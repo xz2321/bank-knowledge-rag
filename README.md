@@ -4,15 +4,15 @@
 
 ## 界面预览
 
-问答页面（桌面端，答案下方是可回溯到文件 / 章节 / 页码的引用）：
+同一个网页在宽屏浏览器（1440px）下的效果，答案下方是可回溯到文件 / 章节 / 页码的引用：
 
-![问答页面](docs/screenshots/chat-desktop.png)
+![宽屏浏览器](docs/screenshots/chat-wide.png)
 
-| 新对话（空状态） | 移动端 |
+| 新对话（空状态） | 窄屏浏览器（500px） |
 |---|---|
-| ![空状态](docs/screenshots/empty-state.png) | ![移动端](docs/screenshots/chat-mobile.png) |
+| ![空状态](docs/screenshots/empty-state.png) | ![窄屏浏览器](docs/screenshots/chat-narrow.png) |
 
-> 截图中的资料片段仅用于展示引用与排版效果；本仓库不包含原始 PDF、索引和会话数据。
+> 本项目是单个网页应用：没有桌面客户端，也没有手机 App；窄屏截图只是同一页面在手机浏览器宽度下的响应式布局。截图中的资料片段仅用于展示引用与排版效果，本仓库不包含原始 PDF、索引和会话数据。
 
 ## 快速开始
 
