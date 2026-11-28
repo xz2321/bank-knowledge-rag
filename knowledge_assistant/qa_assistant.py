@@ -264,6 +264,12 @@ def clean_snippet(text: str, limit: int = 150) -> str:
     for token in ("**", "__", "`", "$$", "$", "<sub>", "</sub>", "<sup>", "</sup>"):
         flat = flat.replace(token, "")
     flat = SPACE_RE.sub(" ", flat).strip()
+    # 表格里“标签 内容”被拆成两段时，补回冒号，避免片段出现“含义 杜邦分析法”
+    flat = re.sub(
+        r"(^|；)\s*(含义|公式|定义|特点|作用|分类|优点|缺点|注意|适用|条件|计算方式)\s+(?=\S)",
+        r"\1\2：",
+        flat,
+    )
     # 合并小节后，正文里可能重复出现同一标题（如“（一）杜邦分析法 （一）杜邦分析法”）
     flat = re.sub(r"(.{4,40}?)(?:\s+\1)+", r"\1", flat).strip()
     if len(flat) <= limit:
