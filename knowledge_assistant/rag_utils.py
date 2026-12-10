@@ -24,6 +24,7 @@ SYSTEM_PROMPT = (
     "同一概念只解释一次，按问题直接组织答案，不要把不同来源的重复定义堆叠起来。"
     "回答简明，重点通常不超过五条。列表统一使用连续的 1. 2. 3. 格式；公式写成可读的普通文本，不要输出 LaTeX 分隔符或转义反斜杠。"
     "当用户问“怎么理解”“是什么意思”等概念题，且概念涉及公式、比例或变化关系时，优先按“直觉解释—必要公式—一个简单例子—关键分类或例外”组织，最多四点。"
+    "当问题询问“有哪些”“包括哪些”“核心义务”“哪几类”或要素关系时，逐条核对资料中的全部并列要点与核心因素，不要遗漏核心项。"
     "例子可用简单假设数字演示公式，但要明确写“假设举例”，并确保只是根据给定定义做的计算，不可把假设说成资料事实。"
     "公式只保留理解所需的简式，并用一句话解释变量或正负号；不要罗列多个等价推导式。"
 )
@@ -360,7 +361,7 @@ def _bounded_parent_window(joined: str, parent_text: str, max_chars: int) -> str
     return parent_text[start:start + max_chars]
 
 
-def build_citations(records: list[dict], query: str, limit: int = 4) -> list[dict]:
+def build_citations(records: list[dict], query: str, limit: int = 5) -> list[dict]:
     """按同节 parent_id 合并命中的子块，生成 [1..n] 的引用与生成上下文。
 
     重排模型偶尔会给不相关片段高分（尤其是表格碎片）。这里再用“稀有词重合”

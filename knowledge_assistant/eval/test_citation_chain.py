@@ -30,7 +30,6 @@ import expand_gold
 import hybrid_retriever
 import lc_qa_app
 import lc_rag
-import qa_assistant
 import rag_utils
 import rerank
 import retrieval
@@ -39,7 +38,7 @@ from build_knowledge_base import classify_page, clean_routed_markdown, make_mark
 from build_local_index import IMAGE_PLACEHOLDER, extract_subject, inline_image_notes, split_sidecar_page_text
 from eval_rag import configured_judge, evaluate_item, load_gold, load_index, summarize, validate
 from lc_rag import FusionRetriever, deduplicate_documents, expand_subqueries
-from qa_assistant import validate_citations
+from rag_utils import validate_citations
 
 
 class PageRoutingRegressionTests(unittest.TestCase):
@@ -374,20 +373,17 @@ class BugfixRegressionTests(unittest.TestCase):
                 self.assertEqual(msgs[0]["mode"], "")
                 self.assertEqual(msgs[1]["mode"], "refuse")
 
-    def test_health_endpoints_for_lc_qa_app_and_qa_assistant(self):
+    def test_health_endpoint_for_lc_qa_app(self):
         fake_index = SimpleNamespace(chunks=[{"content": "a"}, {"content": "b"}], postings={"a": {0: 1}}, avgdl=1.0)
-        with patch("lc_qa_app.bm25_index", return_value=fake_index), \
-             patch("qa_assistant.bm25_index", return_value=fake_index):
+        with patch("lc_qa_app.bm25_index", return_value=fake_index):
             lc_health = lc_qa_app.health()
-            qa_health = qa_assistant.health()
-        for payload in (lc_health, qa_health):
-            self.assertEqual(payload["status"], "ok")
-            self.assertEqual(payload["tokenizer"], "jieba_search")
-            self.assertEqual(payload["chunks"], 2)
-            self.assertEqual(payload["terms"], 1)
-            self.assertEqual(payload["avgdl"], 1.0)
-            self.assertIn("use_qdrant", payload)
-            self.assertIn("model", payload)
+        self.assertEqual(lc_health["status"], "ok")
+        self.assertEqual(lc_health["tokenizer"], "jieba_search")
+        self.assertEqual(lc_health["chunks"], 2)
+        self.assertEqual(lc_health["terms"], 1)
+        self.assertEqual(lc_health["avgdl"], 1.0)
+        self.assertIn("use_qdrant", lc_health)
+        self.assertIn("model", lc_health)
 
 
 class RetrievalAlgorithmTests(unittest.TestCase):

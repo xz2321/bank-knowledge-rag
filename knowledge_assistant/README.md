@@ -115,13 +115,12 @@ MinerU 会把内嵌图片换成占位符 `[图片已解析，原图未嵌入文�
 | 融合 | 自定义 `FusionRetriever`：两路各自排名 → RRF（`k=60`，权重 0.5/0.5） |
 | 重排 | `RunnableLambda` 包住千问 rerank，失败保留融合顺序 |
 | 生成 | `ChatPromptTemplate`（system + 历史消息 + 资料） `\|` `ChatOpenAI` `\|` `StrOutputParser` |
-| 拒答/引用校验 | 复用 `qa_assistant` 中已验证的实现（阈值、罕见词证据、编号校验） |
+| 拒答/引用校验 | 独立模块 `rag_utils` 实现阈值、罕见词证据、引用编号与覆盖检查 |
 
 注意：
 
 - 对外分数仍是 0~1 可比分（向量余弦 / BM25 饱和分），RRF 分只用于排序，避免破坏 `MIN_RELEVANCE` 语义。
 - 向量或重排不可用时会自动降级（向量 → 纯 BM25；重排 → 保留融合顺序），日志里会打印降级原因。
-- 需要回滚到旧实现：停掉 8090 后改跑 `.\.lc\Scripts\python.exe .\knowledge_assistant\qa_assistant.py`（旧版加权融合）。
 
 ### 问答链路细节
 

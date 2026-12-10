@@ -1,6 +1,6 @@
 """知识库检索核心：领域词典 + jieba 分词 + BM25 倒排与短语提权。
 
-供在线问答（lc_rag / qa_assistant）和向量混合检索（hybrid_retriever）共用，
+供在线问答（lc_rag）和向量混合检索（hybrid_retriever）共用，
 不再提供独立的 HTTP 服务。
 """
 from __future__ import annotations
