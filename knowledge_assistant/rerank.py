@@ -9,11 +9,17 @@ import os
 
 import requests
 
+from config import get_logger
+
 DEFAULT_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+_SESSION = requests.Session()
+logger = get_logger("rerank")
 
 
 def enabled() -> bool:
-    return bool(os.getenv("RERANK_API_KEY") or os.getenv("QWEN_API_KEY") or os.getenv("OPENAI_API_KEY"))
+    return os.getenv("RERANK_ENABLED", "1") != "0" and bool(
+        os.getenv("RERANK_API_KEY") or os.getenv("QWEN_API_KEY")
+    )
 
 
 def rerank(query: str, documents: list[str], top_n: int | None = None) -> list[tuple[int, float]] | None:
@@ -31,7 +37,7 @@ def rerank(query: str, documents: list[str], top_n: int | None = None) -> list[t
         },
     }
     try:
-        response = requests.post(
+        response = _SESSION.post(
             url,
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             json=payload,
@@ -42,5 +48,5 @@ def rerank(query: str, documents: list[str], top_n: int | None = None) -> list[t
         ranked = [(int(item["index"]), float(item.get("relevance_score", 0.0))) for item in results]
         return sorted(ranked, key=lambda pair: pair[1], reverse=True)
     except Exception as exc:  # 重排是增强项，失败不影响主流程
-        print(f"重排不可用（{exc}），按原顺序返回")
+        logger.warning("重排不可用（%s），按原顺序返回", exc)
         return None

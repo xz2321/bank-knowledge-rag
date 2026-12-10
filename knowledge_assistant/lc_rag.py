@@ -1,19 +1,22 @@
 """LangChain LCEL 版 RAG 链路。
 
-链路：多轮改写（LCEL） → 双路检索（LangChain Retriever） → RRF 融合 → 千问重排（Runnable）
-      → 阈值/证据判断（RunnableBranch） → 提示词（ChatPromptTemplate） → DeepSeek（ChatOpenAI）
-      → 引用校验。
+链路：多轮改写（LCEL） → 对比拆解 → 并行双路检索（LangChain Retriever） → 自适应混合融合
+      → 千问重排（Runnable） → 近重复折叠（MMR） → 阈值/证据/尖峰置信判断
+      → DeepSeek（ChatOpenAI） → 引用校验。
 
 说明：
 - 向量召回失败（如账号欠费/网络问题）时自动降级为 BM25，链路不中断；
 - 重排失败时保留融合顺序；
-- 拒答、引用编号校验复用 qa_assistant 里已验证的实现，保证行为一致。
+- 拒答、引用编号校验从独立模块 rag_utils 导入，不依赖旧版 Web 服务。
 """
 from __future__ import annotations
 
 import os
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
@@ -23,17 +26,19 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.retrievers import BaseRetriever
 from langchain_core.runnables import RunnableLambda, RunnablePassthrough
 from langchain_openai import ChatOpenAI
+from qdrant_client import models
 
-from config import load_env
+from config import get_logger, load_env
 
 load_env()
+logger = get_logger("lc_rag")
 
-from retrieval import bm25_search, load_chunks, saturate  # noqa: E402
+from retrieval import bm25_search, clean_for_index, saturate  # noqa: E402
 from rerank import rerank  # noqa: E402
-from qa_assistant import (  # noqa: E402
+from rag_utils import (  # noqa: E402
     ADVICE_RE,
+    SYSTEM_PROMPT,
     build_citations,
-    chat_client,
     format_answer_markdown,
     has_evidence,
     small_talk_reply,
@@ -44,17 +49,6 @@ from qa_assistant import (  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 QDRANT_PATH = Path(os.getenv("QDRANT_PATH", str(ROOT / "knowledge_base_output" / "qdrant")))
 COLLECTION = os.getenv("QDRANT_COLLECTION", "bank_knowledge")
-
-SYSTEM_PROMPT = (
-    "你是严谨的银行考试知识库助手。只根据给定资料回答，不要补充资料以外的知识。"
-    "每条结论后面用 [编号] 标注依据，编号必须来自资料；引用内容必须直接支持对应结论，不能只因主题相近就引用。"
-    "资料不足时明确回答“资料中没有找到依据”，不要编造。"
-    "同一概念只解释一次，按问题直接组织答案，不要把不同来源的重复定义堆叠起来。"
-    "回答简明，重点通常不超过五条。列表统一使用连续的 1. 2. 3. 格式；公式写成可读的普通文本，不要输出 LaTeX 分隔符或转义反斜杠。"
-    "当用户问“怎么理解”“是什么意思”等概念题，且概念涉及公式、比例或变化关系时，优先按“直觉解释—必要公式—一个简单例子—关键分类或例外”组织，最多四点。"
-    "例子可用简单假设数字演示公式，但要明确写“假设举例”，并确保只是根据给定定义做的计算，不可把假设说成资料事实。"
-    "公式只保留理解所需的简式，并用一句话解释变量或正负号；不要罗列多个等价推导式。"
-)
 
 REWRITE_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -107,21 +101,35 @@ class QwenEmbeddings(Embeddings):
 
 
 class QdrantRetriever(BaseRetriever):
-    """向量召回；失败返回空列表，由融合器降级到 BM25。"""
+    """向量召回；支持按学科过滤，失败返回空列表由融合器降级到 BM25。"""
 
     embeddings: Embeddings
-    k: int = 20
+    k: int = 80
+    subject: str | None = None
 
     def _get_relevant_documents(self, query: str, *, run_manager: CallbackManagerForRetrieverRun) -> list[Document]:
-        from hybrid_retriever import qdrant_client
+        from hybrid_retriever import QDRANT_LOCK, qdrant_client
 
+        subject_value = (self.subject or "").strip()
+        query_filter = (
+            models.Filter(
+                must=[models.FieldCondition(key="metadata.subject", match=models.MatchValue(value=subject_value))]
+            )
+            if subject_value
+            else None
+        )
         try:
             vector = self.embeddings.embed_query(query)
-            hits = qdrant_client().query_points(
-                COLLECTION, query=vector, limit=self.k, with_payload=True
-            ).points
+            with QDRANT_LOCK:
+                hits = qdrant_client().query_points(
+                    COLLECTION,
+                    query=vector,
+                    query_filter=query_filter,
+                    limit=self.k,
+                    with_payload=True,
+                ).points
         except Exception as exc:
-            print(f"[LC] 向量召回不可用，降级 BM25：{exc}"[:200])
+            logger.warning("向量召回不可用，降级 BM25：%s", str(exc)[:200])
             return []
         documents: list[Document] = []
         for hit in hits:
@@ -139,13 +147,14 @@ class QdrantRetriever(BaseRetriever):
 
 
 class Bm25Retriever(BaseRetriever):
-    """BM25 独立召回；与向量召回去重合并。"""
+    """BM25 独立召回；支持按学科过滤，与向量召回去重合并。"""
 
-    k: int = 20
+    k: int = 80
+    subject: str | None = None
 
     def _get_relevant_documents(self, query: str, *, run_manager: CallbackManagerForRetrieverRun) -> list[Document]:
         documents: list[Document] = []
-        for _, item, raw in bm25_search(query, limit=self.k):
+        for _, item, raw in bm25_search(query, limit=self.k, subject=self.subject):
             metadata = dict(item.get("metadata") or {})
             metadata.update(
                 {
@@ -159,58 +168,190 @@ class Bm25Retriever(BaseRetriever):
         return documents
 
 
+_LEXICAL_QUERY_RE = re.compile(r"(公式|怎么算|计算|比例|率|乘数|弹性|[A-Za-z]{2,}|[A-Za-z]+\d+)")
+_COMPARE_QUERY_RE = re.compile(
+    r"(.{2,18}?)\s*(?:和|与|跟|及)\s*(.{2,18}?)\s*(?:有什么区别|的区别|有何区别|异同|对比|有什么不同|的关系|怎么选)"
+)
+_QUERY_PREFIX_RE = re.compile(r"^(?:请问|什么是|请简述|简述|比较|分析)")
+
+
+def _adaptive_vector_weight(query: str, base_weight: float) -> float:
+    """含公式、计算词或英文缩写的提问略微提升词法权重；普通语义提问保留默认权重。"""
+    if _LEXICAL_QUERY_RE.search(query or ""):
+        return max(0.35, base_weight - 0.1)
+    return base_weight
+
+
+def expand_subqueries(query: str) -> list[str]:
+    """零 LLM 开销的对比题拆解：把“A 与 B 的区别/关系”补入子实体查询。"""
+    cleaned = (query or "").strip()
+    match = _COMPARE_QUERY_RE.search(cleaned)
+    if not match:
+        return [cleaned]
+    left = _QUERY_PREFIX_RE.sub("", match.group(1)).strip(" ，,。；;：:？?")
+    right = match.group(2).strip(" ，,。；;：:？?")
+    queries = [cleaned]
+    for entity in (left, right):
+        if len(entity) >= 2 and entity not in queries:
+            queries.append(entity)
+    return queries
+
+
+def _doc_key(doc: Document) -> str:
+    parent = doc.metadata.get("parent_id") or doc.metadata.get("title", "")
+    return f"{parent}|{doc.page_content[:80]}"
+
+
 class FusionRetriever(BaseRetriever):
-    """双路 RRF（倒数排名融合），向量路失败时自动退化为纯 BM25。"""
+    """并行双路检索 + 自适应混合融合（RRF + 相对分组合），向量路失败自动退化为纯 BM25。"""
 
     vector: BaseRetriever
     bm25: BaseRetriever
     vector_weight: float = 0.5
     c: int = 60
-    k: int = 20
+    k: int = 36
+    method: str = "hybrid"
 
     def _get_relevant_documents(self, query: str, *, run_manager: CallbackManagerForRetrieverRun) -> list[Document]:
         merged: dict[str, Document] = {}
         ranks: dict[str, dict[str, int]] = {}
 
-        def key_of(doc: Document) -> str:
-            parent = doc.metadata.get("parent_id") or doc.metadata.get("title", "")
-            return f"{parent}|{doc.page_content[:80]}"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            vec_future = pool.submit(self.vector.invoke, query)
+            bm_future = pool.submit(self.bm25.invoke, query)
+            vec_docs = vec_future.result()
+            bm_docs = bm_future.result()
 
-        for rank, doc in enumerate(self.vector.invoke(query), 1):
-            key = key_of(doc)
+        for rank, doc in enumerate(vec_docs, 1):
+            key = _doc_key(doc)
             merged[key] = doc
             ranks.setdefault(key, {})["vector"] = rank
 
-        for rank, doc in enumerate(self.bm25.invoke(query), 1):
-            key = key_of(doc)
-            merged.setdefault(key, doc)
+        for rank, doc in enumerate(bm_docs, 1):
+            key = _doc_key(doc)
+            if key in merged:
+                existing = merged[key]
+                updated_meta = {
+                    **existing.metadata,
+                    "bm25_raw": doc.metadata.get("bm25_raw"),
+                    "bm25_score": doc.metadata.get("bm25_score"),
+                }
+                merged[key] = Document(page_content=existing.page_content, metadata=updated_meta)
+            else:
+                merged[key] = doc
             ranks.setdefault(key, {})["bm25"] = rank
 
-        scored: list[tuple[float, Document]] = []
+        if not merged:
+            return []
+
+        w_vec = _adaptive_vector_weight(query, self.vector_weight)
+        w_bm = 1.0 - w_vec
+        max_bm_raw = max(
+            (float(doc.metadata.get("bm25_raw") or 0.0) for doc in merged.values()),
+            default=0.0,
+        )
+
+        preliminary: list[tuple[float, float, Document]] = []
+        max_rrf = 0.0
         for key, doc in merged.items():
             entry = ranks[key]
             rrf = 0.0
             vector_rank = entry.get("vector")
             bm25_rank = entry.get("bm25")
             if vector_rank:
-                rrf += self.vector_weight / (self.c + vector_rank)
+                rrf += w_vec / (self.c + vector_rank)
             if bm25_rank:
-                rrf += (1 - self.vector_weight) / (self.c + bm25_rank)
+                rrf += w_bm / (self.c + bm25_rank)
+            if rrf > max_rrf:
+                max_rrf = rrf
+
             metadata = dict(doc.metadata)
-            # 融合分只用于排序；对外分数仍用 0~1 的可比分数（向量余弦 / BM25 饱和分），
-            # 这样阈值 0.35 和证据判断的语义不会被 RRF 的小数值破坏。
             vector_score = float(metadata.get("vector_score", 0.0) or 0.0)
             bm25_score = float(metadata.get("bm25_score", 0.0) or 0.0)
+            bm25_raw = float(metadata.get("bm25_raw", 0.0) or 0.0)
+            bm_norm = (bm25_raw / max_bm_raw) if max_bm_raw > 0 else bm25_score
+            cc_score = w_vec * vector_score + w_bm * bm_norm
+
+            # 对外分数保持 0~1 可比分数语义，避免破坏 MIN_RELEVANCE 阈值判断。
             if vector_score and bm25_score:
                 comparable = 0.7 * vector_score + 0.3 * bm25_score
             else:
                 comparable = vector_score or bm25_score
-            metadata["fusion_score"] = rrf
             metadata["score"] = comparable
-            scored.append((rrf, Document(page_content=doc.page_content, metadata=metadata)))
+            preliminary.append((rrf, cc_score, Document(page_content=doc.page_content, metadata=metadata)))
+
+        mode = (self.method or "hybrid").lower()
+        scored: list[tuple[float, Document]] = []
+        for rrf, cc_score, doc in preliminary:
+            rrf_norm = (rrf / max_rrf) if max_rrf > 0 else 0.0
+            if mode == "rrf":
+                rank_score = rrf
+            elif mode == "cc":
+                rank_score = cc_score
+            else:
+                rank_score = 0.6 * rrf_norm + 0.4 * cc_score
+            doc.metadata["fusion_score"] = rank_score
+            scored.append((rank_score, doc))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [doc for _, doc in scored[: self.k]]
+
+
+def _char_bigrams(text: str) -> set[str]:
+    cleaned = re.sub(r"\s+", "", clean_for_index(text)).lower()
+    if len(cleaned) < 2:
+        return set(cleaned)
+    return {cleaned[i:i + 2] for i in range(len(cleaned) - 1)}
+
+
+def deduplicate_documents(documents: list[Document], top_k: int, threshold: float = 0.72) -> list[Document]:
+    """Rerank 后近重复折叠：跨教材雷同段降权让位给互补片段，不足 top_k 时顺序补齐。"""
+    if len(documents) <= 1:
+        return documents
+    selected: list[Document] = []
+    selected_grams: list[set[str]] = []
+    deferred: list[Document] = []
+    for doc in documents:
+        grams = _char_bigrams(doc.page_content)
+        redundant = False
+        if grams:
+            for existing in selected_grams:
+                union = len(grams | existing)
+                if union and (len(grams & existing) / union) >= threshold:
+                    redundant = True
+                    break
+        if redundant:
+            deferred.append(doc)
+        else:
+            selected.append(doc)
+            selected_grams.append(grams)
+    if len(selected) < top_k and deferred:
+        need = top_k - len(selected)
+        selected.extend(deferred[:need])
+        deferred = deferred[need:]
+    return selected + deferred
+
+
+def _retrieve_candidates(retriever: FusionRetriever, query: str) -> list[Document]:
+    subqueries = expand_subqueries(query)
+    if len(subqueries) == 1:
+        return retriever.invoke(subqueries[0])
+    merged: dict[str, Document] = {}
+    for idx, subq in enumerate(subqueries):
+        for doc in retriever.invoke(subq):
+            key = _doc_key(doc)
+            weight = 1.0 if idx == 0 else 0.9
+            weighted_fusion = float(doc.metadata.get("fusion_score", 0.0) or 0.0) * weight
+            existing = merged.get(key)
+            if existing is None or weighted_fusion > float(existing.metadata.get("_subq_rank", 0.0)):
+                meta = {**doc.metadata, "_subq_rank": weighted_fusion}
+                merged[key] = Document(page_content=doc.page_content, metadata=meta)
+    ranked = sorted(
+        merged.values(),
+        key=lambda d: float(d.metadata.get("_subq_rank", 0.0)),
+        reverse=True,
+    )
+    return ranked[: retriever.k]
 
 
 def rerank_documents(payload: dict) -> dict:
@@ -248,11 +389,19 @@ def records_from_documents(documents: list[Document]) -> list[dict]:
 
 
 def recall_depth() -> int:
-    """两路召回的深度：默认取全部子块，可用 RECALL_DEPTH 覆盖。"""
+    """两路粗排的默认召回深度（80）；可通过 RECALL_DEPTH 环境变量覆盖。"""
     value = os.getenv("RECALL_DEPTH", "").strip()
     if value.isdigit() and int(value) > 0:
         return int(value)
-    return max(1, len(load_chunks()))
+    return 80
+
+
+def rerank_candidate_limit(top_k: int) -> int:
+    """送入 Rerank 的候选数（默认 max(36, top_k * 6)）；可通过 RERANK_CANDIDATES 覆盖。"""
+    value = os.getenv("RERANK_CANDIDATES", "").strip()
+    if value.isdigit() and int(value) > 0:
+        return int(value)
+    return max(36, top_k * 6)
 
 
 class EmptyRetriever(BaseRetriever):
@@ -262,16 +411,38 @@ class EmptyRetriever(BaseRetriever):
         return []
 
 
-def build_retriever(top_k: int) -> FusionRetriever:
+_EMBEDDINGS_CACHE: dict[str, Any] = {"key": None, "instance": None}
+_EMBEDDINGS_LOCK = threading.Lock()
+
+
+def _get_embeddings() -> QwenEmbeddings:
+    key = (
+        os.getenv("EMBEDDING_API_KEY") or os.getenv("QWEN_API_KEY") or os.getenv("OPENAI_API_KEY") or "",
+        os.getenv("EMBEDDING_BASE_URL") or os.getenv("QWEN_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "",
+        os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"),
+    )
+    with _EMBEDDINGS_LOCK:
+        if _EMBEDDINGS_CACHE["key"] != key or _EMBEDDINGS_CACHE["instance"] is None:
+            _EMBEDDINGS_CACHE["key"] = key
+            _EMBEDDINGS_CACHE["instance"] = QwenEmbeddings()
+        return _EMBEDDINGS_CACHE["instance"]
+
+
+def build_retriever(top_k: int, subject: str | None = None) -> FusionRetriever:
     depth = recall_depth()
     use_vector = os.getenv("USE_QDRANT", "1") == "1"
-    vector: BaseRetriever = QdrantRetriever(embeddings=QwenEmbeddings(), k=depth) if use_vector else EmptyRetriever()
+    vector: BaseRetriever = (
+        QdrantRetriever(embeddings=_get_embeddings(), k=depth, subject=subject)
+        if use_vector
+        else EmptyRetriever()
+    )
     return FusionRetriever(
         vector=vector,
-        bm25=Bm25Retriever(k=depth),
+        bm25=Bm25Retriever(k=depth, subject=subject),
         vector_weight=float(os.getenv("RRF_VECTOR_WEIGHT", "0.5")),
         c=int(os.getenv("RRF_K", "60")),
-        k=max(20, top_k * 4),
+        k=rerank_candidate_limit(top_k),
+        method=os.getenv("FUSION_METHOD", "hybrid"),
     )
 
 
@@ -291,8 +462,20 @@ def condense(history: list[dict], question: str) -> str:
         rewritten = re.sub(r"^(改写[:：]?)", "", rewritten).strip().strip('"“”').splitlines()[0]
         return rewritten or question
     except Exception as exc:
-        print(f"[LC] 改写失败：{exc}"[:160])
+        logger.warning("问题改写失败，使用原问题：%s", str(exc)[:160])
         return question
+
+
+def _cancelled_reply(partial: str, best: float, query: str) -> dict:
+    return {
+        "mode": "cancelled",
+        "answer": partial,
+        "citations": [],
+        "sources": [],
+        "grounded": False,
+        "best_score": round(best, 4),
+        "question_used": query,
+    }
 
 
 def format_context(citations: list[dict]) -> str:
@@ -308,6 +491,8 @@ def answer(
     debug: bool = False,
     progress=None,
     on_token=None,
+    subject: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     """执行一次 LCEL 问答，返回与旧接口一致的字段。"""
     history = history or []
@@ -323,22 +508,45 @@ def answer(
                 "citations": [], "sources": [], "grounded": False, "best_score": 0.0,
                 "question_used": question, "reason": "policy"}
 
-    # 2) LCEL：改写 → 检索（FusionRetriever）→ 重排（Runnable）
+    # 2) LCEL：改写 → 对比拆解 + 并行双路检索 → 重排 → 近重复折叠
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_reply("", 0.0, question)
     if progress:
         progress("正在检索相关资料…")
     search_query = condense(history, question)
-    retriever = build_retriever(top_k)
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_reply("", 0.0, search_query)
+    retriever = build_retriever(top_k, subject=subject)
+
+    def _rerank_if_active(payload: dict) -> dict:
+        if cancel_event is not None and cancel_event.is_set():
+            return payload
+        return rerank_documents(payload)
+
     retrieval = RunnablePassthrough.assign(
-        documents=RunnableLambda(lambda payload: retriever.invoke(payload["query"]))
-    ) | RunnableLambda(rerank_documents)
+        documents=RunnableLambda(lambda payload: _retrieve_candidates(retriever, payload["query"]))
+    ) | RunnableLambda(_rerank_if_active)
     retrieved = retrieval.invoke({"query": search_query})
-    documents: list[Document] = retrieved["documents"]
-    # 重排覆盖整个候选池，但对外只保留前 top_k，与旧版/评测口径保持一致
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_reply("", 0.0, search_query)
+    documents: list[Document] = deduplicate_documents(retrieved["documents"], top_k=max(1, top_k))
+    # 重排覆盖整个候选池，去冗余后对外保留前 top_k
     records = records_from_documents(documents[: max(1, top_k)])
 
     threshold = float(os.getenv("MIN_RELEVANCE", "0.35"))
     best = max((float(record.get("score", 0) or 0) for record in records), default=0.0)
-    weak = bool(records) and best < float(os.getenv("WEAK_EVIDENCE_SCORE", "0.85")) and not has_evidence(records, search_query)
+    fifth = float(records[min(4, len(records) - 1)].get("score", 0) or 0) if len(records) >= 2 else best
+    peak_confident = (
+        len(records) >= 2
+        and best >= float(os.getenv("PEAK_CONFIDENCE_SCORE", "0.78"))
+        and (best - fifth) >= 0.15
+    )
+    weak = (
+        bool(records)
+        and best < float(os.getenv("WEAK_EVIDENCE_SCORE", "0.85"))
+        and not peak_confident
+        and not has_evidence(records, search_query)
+    )
     if not records or best < threshold or weak:
         if progress:
             progress("没有找到足够相关的依据，正在整理答复…")
@@ -355,6 +563,8 @@ def answer(
         }
 
     # 3) 引用 + 校验
+    if cancel_event is not None and cancel_event.is_set():
+        return _cancelled_reply("", best, search_query)
     if progress:
         progress("已找到相关资料，正在生成答案…")
     citations = build_citations(records, search_query)
@@ -368,6 +578,8 @@ def answer(
     if on_token:
         chunks = []
         for chunk in answer_chain.stream(chain_input):
+            if cancel_event is not None and cancel_event.is_set():
+                return _cancelled_reply("".join(chunks), best, search_query)
             if chunk:
                 chunks.append(chunk)
                 on_token(chunk)
@@ -389,6 +601,7 @@ def answer(
             "heading": item["heading"],
             "score": item["score"],
             "snippet": item["snippet"],
+            "full_text": item.get("full_text", ""),
             "source_path": item.get("source_path") or source_path_for(item["title"]),
             "parent_id": item.get("parent_id", ""),
             "page": item.get("page"),

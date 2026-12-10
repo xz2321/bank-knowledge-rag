@@ -371,6 +371,18 @@ def fill_estimated_pages(records: list[dict]) -> int:
     return filled
 
 
+def extract_subject(source: str) -> str:
+    """从资料文件名提取规范的学科分类（兼容无连字符的资料名）。"""
+    clean_name = re.sub(r"\.pdf$", "", source, flags=re.IGNORECASE).strip()
+    if "-" in clean_name:
+        return clean_name.split("-", 1)[0].strip()
+    if "法律" in clean_name:
+        return "法律"
+    if "·" in clean_name:
+        return clean_name.split("·", 1)[1].strip()[:4] or clean_name
+    return clean_name
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", type=Path, default=ROOT / "knowledge_base_output" / "markdown")
@@ -386,7 +398,7 @@ def main() -> int:
         # 否则每次重建索引都会把所有图片重新识别一遍（几分钟 + 额外费用）。
         text = path.read_text(encoding="utf-8", errors="replace")
         source = path.name.removesuffix(".md")
-        subject = source.split("-")[0]
+        subject = extract_subject(source)
         pdf = find_pdf(source)
         page_full, page_offsets, page_total = page_index(pdf) if pdf else ("", [], 0)
         print(f"{source}: PDF={pdf.name if pdf else '未找到'}，{page_total} 页")
@@ -439,7 +451,7 @@ def main() -> int:
                             "parent": parent_text,
                             "page": page,
                             "page_end": page_end,
-                            "page_estimated": False if marked_start is not None else None,
+                            "page_estimated": False,
                             "page_source": "parser" if marked_start is not None else "text_match",
                         },
                     })
