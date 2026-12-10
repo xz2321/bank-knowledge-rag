@@ -83,6 +83,12 @@ aside .brand small{display:block;font-weight:400;color:var(--faint);font-size:11
 }
 .newbtn:hover{background:var(--brand-hover);box-shadow:0 6px 18px rgba(0,113,227,.3)}
 .new-plus{font-size:16px;font-weight:400;line-height:1;margin-top:-1px}
+.session-search{
+  width:100%;margin:0 0 12px;padding:7px 12px;border:1px solid var(--line);border-radius:10px;
+  background:var(--surface);color:var(--text);font:inherit;font-size:12.5px;outline:none;
+}
+.session-search:focus{border-color:color-mix(in srgb,var(--brand) 50%,transparent)}
+.session-search::placeholder{color:var(--faint)}
 .section-label{padding:0 10px 8px;color:var(--faint);font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase}
 .sessions{flex:1;overflow-y:auto;padding:0 0 12px;scrollbar-width:thin;scrollbar-color:rgba(0,0,0,.15) transparent}
 .sessions::-webkit-scrollbar{width:6px}
@@ -115,8 +121,13 @@ header{
   -webkit-backdrop-filter:saturate(180%) blur(20px);
   backdrop-filter:saturate(180%) blur(20px);
 }
-header h1{margin:0;font-size:17px;font-weight:600;letter-spacing:-.015em;max-width:min(64vw,680px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+header h1{flex:1;min-width:0;margin:0;font-size:17px;font-weight:600;letter-spacing:-.015em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 header .meta{font-size:12px;color:var(--faint);font-weight:400}
+.subject-select{
+  margin-left:auto;height:32px;padding:0 12px;border:1px solid var(--line-strong);border-radius:980px;
+  background:var(--surface);color:var(--text);font:inherit;font-size:12.5px;max-width:160px;cursor:pointer;
+}
+.subject-select:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(0,113,227,.22)}
 
 #log{
   flex:1;overflow-y:auto;width:100%;
@@ -160,8 +171,9 @@ header .meta{font-size:12px;color:var(--faint);font-weight:400}
   background:var(--surface);border:1px solid var(--line);border-radius:var(--radius-lg);
   overflow:hidden;box-shadow:var(--shadow-sm);
 }
-.cites .row{padding:14px 16px;border-top:1px solid var(--line);font-size:13.5px;line-height:1.65;min-width:0}
+.cites .row{padding:14px 16px;border-top:1px solid var(--line);font-size:13.5px;line-height:1.65;min-width:0;transition:background .35s ease}
 .cites .row:first-child{border-top:0}
+.cites .row.cite-highlight{background:var(--brand-soft)}
 .cite-head{display:flex;align-items:center;gap:8px}
 .cite-id{
   flex:none;font-size:11px;font-weight:600;color:var(--brand);
@@ -177,6 +189,15 @@ header .meta{font-size:12px;color:var(--faint);font-weight:400}
 }
 .cite-page-link:hover{background:var(--brand-soft)}
 .cite-snip{color:var(--muted);margin-top:8px;padding-left:10px;border-left:2px solid var(--line-strong);font-size:13px}
+.cite-full{
+  margin-top:8px;padding:10px 12px;border-radius:10px;background:var(--surface-2);
+  color:var(--text);font-size:12.5px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.cite-toggle{
+  margin-top:6px;padding:0;border:0;background:transparent;color:var(--brand);
+  font-size:11.5px;font-weight:500;
+}
+.cite-toggle:hover{text-decoration:underline}
 .cite-src{color:var(--faint);font-size:11px;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .bubble p{margin:0 0 10px}
@@ -189,10 +210,16 @@ header .meta{font-size:12px;color:var(--faint);font-weight:400}
 .bubble code{background:var(--surface-2);padding:2px 6px;border-radius:6px;font-size:14px}
 .cite-ref{
   display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;margin:0 2px;
-  border-radius:5px;background:var(--brand-soft);color:var(--brand);
-  font-size:11px;font-weight:600;vertical-align:1px;font-variant-numeric:tabular-nums;
+  border:0;border-radius:5px;background:var(--brand-soft);color:var(--brand);
+  font-size:11px;font-weight:600;vertical-align:1px;font-variant-numeric:tabular-nums;cursor:pointer;
 }
-.meta-line{font-size:11.5px;color:var(--faint);margin:8px 4px 0;line-height:1.5}
+.cite-ref:hover{background:color-mix(in srgb,var(--brand) 18%,transparent)}
+.meta-line{font-size:11.5px;color:var(--faint);margin:8px 4px 0;line-height:1.5;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.copy-btn{
+  padding:2px 9px;border:1px solid var(--line-strong);border-radius:980px;background:var(--surface);
+  color:var(--muted);font-size:11px;line-height:1.4;
+}
+.copy-btn:hover{color:var(--text);border-color:var(--brand)}
 
 /* ---------- 输入区 ---------- */
 .composer{
@@ -218,6 +245,8 @@ button.send{
   box-shadow:0 4px 12px rgba(0,113,227,.22);
 }
 button.send:hover{background:var(--brand-hover)}
+button.send.stop{background:var(--danger);box-shadow:0 4px 12px rgba(255,59,48,.24)}
+button.send.stop:hover{opacity:.92}
 button.send:disabled{opacity:.42;box-shadow:none;transform:none;cursor:default}
 .hint{max-width:820px;margin:10px auto 0;font-size:11.5px;color:var(--faint);text-align:center}
 
@@ -265,7 +294,9 @@ button.send:disabled{opacity:.42;box-shadow:none;transform:none;cursor:default}
   #sidebar-shade.active{display:block;position:fixed;z-index:20;inset:0;background:rgba(0,0,0,.28);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
   .mobile-toggle{display:grid}
   header{height:54px;padding:0 12px;gap:10px}
-  header h1{font-size:15px;max-width:58vw}
+  header h1{font-size:15px}
+  header .meta{display:none}
+  .subject-select{max-width:108px;font-size:12px;padding:0 8px}
   #log{padding:22px 14px 24px}
   .msg{margin-bottom:20px}
   .bubble{max-width:92%;font-size:15px;padding:12px 15px;border-radius:18px}
@@ -295,6 +326,7 @@ button.send:disabled{opacity:.42;box-shadow:none;transform:none;cursor:default}
     <span class="brand-copy">银行知识库<small>本地资料 · 引用可溯源</small></span>
   </div>
   <button class="newbtn" onclick="newSession()"><span class="new-plus">＋</span><span class="new-label">新对话</span></button>
+  <input id="session-search" class="session-search" type="search" placeholder="搜索历史对话…" oninput="renderSessionList()">
   <div class="section-label">最近对话</div>
   <div class="sessions" id="sessions"></div>
   <div class="sidebar-note"><span class="status-dot"></span><span>仅依据已导入资料作答</span></div>
@@ -302,7 +334,7 @@ button.send:disabled{opacity:.42;box-shadow:none;transform:none;cursor:default}
 <div id="sidebar-shade" onclick="toggleSidebar(false)"></div>
 
 <main>
-  <header><button class="mobile-toggle" onclick="toggleSidebar()" aria-label="打开会话列表">☰</button><h1 id="title">新对话</h1><span class="meta" id="meta"></span></header>
+  <header><button class="mobile-toggle" onclick="toggleSidebar()" aria-label="打开会话列表">☰</button><h1 id="title">新对话</h1><span class="meta" id="meta"></span><select id="subject-filter" class="subject-select" aria-label="按学科筛选"><option value="">全部学科</option></select></header>
   <div id="log"></div>
   <div class="composer">
     <div class="inner">
@@ -316,6 +348,8 @@ button.send:disabled{opacity:.42;box-shadow:none;transform:none;cursor:default}
 <script>
 let current = null;          // { id, title }
 let busy = false;
+let activeAbort = null;
+let cachedSessions = [];
 
 async function api(path, options) {
   const response = await fetch(path, options || {});
@@ -350,7 +384,7 @@ function renderInline(text) {
   return text
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/\[(\d+)\]/g, '<span class="cite-ref">[$1]</span>');
+    .replace(/\[(\d+)\]/g, '<button type="button" class="cite-ref" data-cite-id="$1">[$1]</button>');
 }
 
 function renderMarkdown(text) {
@@ -387,6 +421,7 @@ function renderCitations(box, citations) {
   const wrap = el('div', 'cites');
   citations.forEach(function (c) {
     const row = el('div', 'row');
+    row.dataset.citeId = String(c.id);
     const head = el('div', 'cite-head');
     head.appendChild(el('span', 'cite-id', '[' + c.id + ']'));
     head.appendChild(el('span', 'cite-title', c.title || '本地知识库'));
@@ -415,6 +450,19 @@ function renderCitations(box, citations) {
     }
     if (metaRow.childNodes.length) row.appendChild(metaRow);
     if (c.snippet) row.appendChild(el('div', 'cite-snip', c.snippet));
+    if (c.full_text && c.full_text.length > (c.snippet || '').length + 20) {
+      const fullBox = el('div', 'cite-full', c.full_text);
+      fullBox.hidden = true;
+      const toggleBtn = el('button', 'cite-toggle', '展开原文');
+      toggleBtn.type = 'button';
+      toggleBtn.onclick = function () {
+        const expanded = !fullBox.hidden;
+        fullBox.hidden = expanded;
+        toggleBtn.textContent = expanded ? '展开原文' : '收起原文';
+      };
+      row.appendChild(toggleBtn);
+      row.appendChild(fullBox);
+    }
     if (c.source_path) {
       const src = el('div', 'cite-src', c.source_path);
       src.title = c.source_path;
@@ -423,6 +471,25 @@ function renderCitations(box, citations) {
     wrap.appendChild(row);
   });
   box.appendChild(wrap);
+}
+
+function buildMetaLine(metaText, copyText) {
+  if (!metaText && !copyText) return null;
+  const metaLine = el('div', 'meta-line');
+  if (metaText) metaLine.appendChild(el('span', '', metaText));
+  if (copyText) {
+    const copyBtn = el('button', 'copy-btn', '复制');
+    copyBtn.type = 'button';
+    copyBtn.onclick = async function () {
+      try {
+        await navigator.clipboard.writeText(copyText);
+        copyBtn.textContent = '已复制';
+        setTimeout(function () { copyBtn.textContent = '复制'; }, 1500);
+      } catch (e) {}
+    };
+    metaLine.appendChild(copyBtn);
+  }
+  return metaLine;
 }
 
 function addMessage(role, text, opts) {
@@ -436,7 +503,8 @@ function addMessage(role, text, opts) {
   }
   row.appendChild(bubble);
   renderCitations(row, opts.citations);
-  if (opts.meta) row.appendChild(el('div', 'meta-line', opts.meta));
+  const metaLine = buildMetaLine(opts.meta, role === 'assistant' ? (opts.copyText || text) : '');
+  if (metaLine) row.appendChild(metaLine);
   document.getElementById('log').appendChild(row);
   if (!opts.noScroll) row.scrollIntoView({block: 'end', behavior: 'smooth'});
   return row;
@@ -484,23 +552,35 @@ function setHeader(title, meta) {
   document.getElementById('meta').textContent = meta || '';
 }
 
+function renderSessionList() {
+  const list = document.getElementById('sessions');
+  const query = ((document.getElementById('session-search') || {}).value || '').trim().toLowerCase();
+  list.innerHTML = '';
+  cachedSessions
+    .filter(function (s) {
+      if (!query) return true;
+      return (s.title || '').toLowerCase().includes(query) || (s.last_question || '').toLowerCase().includes(query);
+    })
+    .forEach(function (s) {
+      const item = el('div', 'sess' + (current && current.id === s.id ? ' active' : ''));
+      const text = el('div', 't');
+      text.appendChild(el('div', '', s.title || '新对话'));
+      text.appendChild(el('div', 'd', fmtTime(s.updated_at) + ' · ' + s.message_count + ' 条'));
+      const del = el('button', 'x', '×');
+      del.title = '删除该会话';
+      del.onclick = function (event) { event.stopPropagation(); removeSession(s.id); };
+      item.appendChild(text);
+      item.appendChild(del);
+      item.onclick = function () { openSession(s.id, s.title); };
+      list.appendChild(item);
+    });
+}
+
 async function refreshSessions() {
   const data = await api('/sessions');
-  const list = document.getElementById('sessions');
-  list.innerHTML = '';
-  (data.sessions || []).forEach(function (s) {
-    const item = el('div', 'sess' + (current && current.id === s.id ? ' active' : ''));
-    const text = el('div', 't');
-    text.appendChild(el('div', '', s.title || '新对话'));
-    text.appendChild(el('div', 'd', fmtTime(s.updated_at) + ' · ' + s.message_count + ' 条'));
-    const del = el('button', 'x', '×');
-    del.title = '删除该会话';
-    del.onclick = function (event) { event.stopPropagation(); removeSession(s.id); };
-    item.appendChild(text);
-    item.appendChild(del);
-    item.onclick = function () { openSession(s.id, s.title); };
-    list.appendChild(item);
-  });
+  cachedSessions = data.sessions || [];
+  renderSessionList();
+  return cachedSessions;
 }
 
 async function newSession() {
@@ -522,7 +602,7 @@ async function openSession(sessionId, title) {
   setHeader(title || '对话', data.messages.length + ' 条消息');
   data.messages.forEach(function (m) {
     if (m.role === 'user') addMessage('user', m.content, {noScroll: true});
-    else if (m.content === '知识库中没有找到依据。') addMessage('refuse', m.content, {noScroll: true});
+    else if (m.mode === 'refuse' || (!m.mode && m.content === '知识库中没有找到依据。')) addMessage('refuse', m.content, {noScroll: true});
     else addMessage('assistant', m.content, {citations: m.citations, noScroll: true});
   });
   if (!data.messages.length) renderEmpty(true);
@@ -543,32 +623,52 @@ async function removeSession(sessionId) {
 }
 
 async function send() {
+  if (busy) {
+    if (activeAbort) activeAbort.abort();
+    return;
+  }
   const input = document.getElementById('q');
   const question = input.value.trim();
-  if (!question || busy) return;
+  if (!question) return;
   if (!current) current = {id: null, title: '新对话'};
   const requestSession = current;
   busy = true;
-  document.getElementById('send').disabled = true;
+  activeAbort = new AbortController();
+  const sendBtn = document.getElementById('send');
+  sendBtn.textContent = '停止';
+  sendBtn.classList.add('stop');
   document.getElementById('q').value = '';
 
   const empty = document.querySelector('.empty');
   if (empty) empty.remove();
   addMessage('user', question);
-  const pending = addMessage('assistant', '正在检索并生成答案…');
+  const pending = addMessage('assistant', '正在检索并生成答案…', {copyText: ''});
+  const pendingBubble = pending.querySelector('.bubble');
+  let rafId = null;
+  let streamedAnswer = '';
+
+  function flushStreamMarkdown() {
+    rafId = null;
+    if (pending.isConnected) pendingBubble.innerHTML = renderMarkdown(streamedAnswer);
+  }
+  function scheduleStreamRender() {
+    if (rafId === null) rafId = requestAnimationFrame(flushStreamMarkdown);
+  }
+
   setHeader(current && current.id ? current.title : '新对话', '正在处理…');
 
   try {
+    const subject = (document.getElementById('subject-filter') || {}).value || null;
     const response = await fetch('/chat/stream', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({question: question, session_id: requestSession.id || null})
+      body: JSON.stringify({question: question, session_id: requestSession.id || null, subject: subject}),
+      signal: activeAbort.signal
     });
     if (!response.ok || !response.body) throw new Error('HTTP ' + response.status);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    let streamedAnswer = '';
     let data = null;
     while (true) {
       const part = await reader.read();
@@ -585,15 +685,15 @@ async function send() {
             if (!note) { note = el('div', 'meta-line'); pending.appendChild(note); }
             note.textContent = event.message;
           } else {
-            pending.querySelector('.bubble').textContent = event.message;
+            pendingBubble.textContent = event.message;
           }
         } else if (event.type === 'token') {
           if (!streamedAnswer) {
-            pending.querySelector('.bubble').textContent = '';
+            pendingBubble.textContent = '';
             pending.appendChild(el('div', 'meta-line', '正在生成答案…'));
           }
           streamedAnswer += event.content;
-          pending.querySelector('.bubble').textContent = streamedAnswer;
+          scheduleStreamRender();
           document.getElementById('log').scrollTop = document.getElementById('log').scrollHeight;
         } else if (event.type === 'done') {
           data = event.result;
@@ -603,13 +703,18 @@ async function send() {
       }
       if (part.done || data) break;
     }
+    if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
     if (!data) throw new Error('流式响应意外结束');
-    pending.remove();
     if (!requestSession.id) requestSession.id = data.session_id;
     // 请求期间如果用户切换/删除了会话，结果留在原会话中，不混入当前页面。
-    if (current !== requestSession) return;
+    if (current !== requestSession) { pending.remove(); return; }
+
+    pending.querySelectorAll('.cites, .meta-line').forEach(function (n) { n.remove(); });
     if (data.mode === 'chat') {
-      addMessage('assistant', data.answer, {meta: ''});
+      pending.className = 'msg assistant';
+      pendingBubble.innerHTML = renderMarkdown(data.answer);
+      const ml = buildMetaLine('', data.answer);
+      if (ml) pending.appendChild(ml);
     } else {
       const meta = (data.question_used && data.question_used !== question ? '检索用问题：' + data.question_used + ' · ' : '')
         + '最高相关度 ' + data.best_score;
@@ -626,26 +731,68 @@ async function send() {
         : '';
       const reviewNote = ' · 未启用模型依据复核，请结合引用原文核对';
       if (data.mode === 'refuse' || data.grounded === false) {
-        addMessage('refuse', data.answer, {meta: meta + '（低于阈值 ' + data.threshold + '）'});
+        pending.className = 'msg refuse';
+        pendingBubble.textContent = data.answer;
+        const ml = buildMetaLine(meta + '（低于阈值 ' + data.threshold + '）', '');
+        if (ml) pending.appendChild(ml);
       } else {
-        addMessage('assistant', data.answer, {citations: data.citations,
-          meta: meta + supportNote + reviewNote});
+        pending.className = 'msg assistant';
+        pendingBubble.innerHTML = renderMarkdown(data.answer);
+        renderCitations(pending, data.citations);
+        const ml = buildMetaLine(meta + supportNote + reviewNote, data.answer);
+        if (ml) pending.appendChild(ml);
       }
     }
     if (requestSession.title === '新对话' || !requestSession.title) requestSession.title = question;
     setHeader(requestSession.title, '');
     input.disabled = false;
   } catch (error) {
-    pending.remove();
-    if (current === requestSession) addMessage('refuse', '请求失败：' + error);
+    if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+    if (error && error.name === 'AbortError') {
+      if (current === requestSession) {
+        pending.querySelectorAll('.meta-line').forEach(function (n) { n.remove(); });
+        if (streamedAnswer) {
+          pendingBubble.innerHTML = renderMarkdown(streamedAnswer);
+          const ml = buildMetaLine('已停止生成', streamedAnswer);
+          if (ml) pending.appendChild(ml);
+        } else {
+          pending.className = 'msg refuse';
+          pendingBubble.textContent = '已取消本次回答。';
+        }
+      }
+    } else {
+      pending.remove();
+      if (current === requestSession) addMessage('refuse', '请求失败：' + error);
+    }
   } finally {
     busy = false;
-    document.getElementById('send').disabled = false;
+    activeAbort = null;
+    const sendBtn = document.getElementById('send');
+    sendBtn.textContent = '发送';
+    sendBtn.classList.remove('stop');
+    sendBtn.disabled = false;
     document.getElementById('q').disabled = false;
     document.getElementById('q').focus();
     await refreshSessions();
   }
 }
+
+document.getElementById('log').addEventListener('click', function (event) {
+  const btn = event.target.closest('.cite-ref');
+  if (!btn) return;
+  const msg = btn.closest('.msg');
+  if (!msg) return;
+  const citeId = btn.dataset.citeId;
+  const target = Array.from(msg.querySelectorAll('.cites .row')).find(function (row) {
+    return row.dataset.citeId === citeId;
+  });
+  if (!target) return;
+  target.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  target.classList.remove('cite-highlight');
+  void target.offsetWidth;
+  target.classList.add('cite-highlight');
+  setTimeout(function () { target.classList.remove('cite-highlight'); }, 1600);
+});
 
 document.getElementById('q').addEventListener('keydown', function (event) {
   if (event.key === 'Enter' && !event.shiftKey) {
@@ -654,9 +801,23 @@ document.getElementById('q').addEventListener('keydown', function (event) {
   }
 });
 
+async function loadSubjects() {
+  const select = document.getElementById('subject-filter');
+  if (!select) return;
+  try {
+    const data = await api('/subjects');
+    (data.subjects || []).forEach(function (name) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      select.appendChild(opt);
+    });
+  } catch (e) {}
+}
+
 (async function boot() {
-  await refreshSessions();
-  const list = (await api('/sessions')).sessions || [];
+  loadSubjects();
+  const list = await refreshSessions();
   if (list.length) {
     await openSession(list[0].id, list[0].title);
   } else {

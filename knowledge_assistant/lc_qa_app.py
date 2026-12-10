@@ -12,13 +12,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
-from config import load_env
+from config import get_logger, load_env
 
 load_env()
+logger = get_logger("lc_qa_app")
 
 import chat_store as store  # noqa: E402
 import lc_rag  # noqa: E402
-from retrieval import bm25_index  # noqa: E402
+from retrieval import bm25_index, list_subjects  # noqa: E402
 from build_local_index import find_pdf  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,9 +29,10 @@ ROOT = Path(__file__).resolve().parents[1]
 async def lifespan(_: FastAPI):
     bm25_index()
     store.init()
-    print(
-        f"[LC] 启动：FUSION=rrf(LCEL) | MIN_RELEVANCE={os.getenv('MIN_RELEVANCE', '0.35')} "
-        f"| MODEL={os.getenv('CHAT_MODEL')}"
+    logger.info(
+        "启动服务：FUSION=rrf(LCEL) | MIN_RELEVANCE=%s | MODEL=%s",
+        os.getenv("MIN_RELEVANCE", "0.35"),
+        os.getenv("CHAT_MODEL"),
     )
     yield
 
@@ -49,11 +51,31 @@ class ChatRequest(BaseModel):
     session_id: str | None = None
     history: list[ChatMessage] = []
     debug: bool = False
+    subject: str | None = None
 
 
 @app.get("/", response_class=HTMLResponse)
 def home() -> str:
     return (Path(__file__).with_name("qa.html")).read_text(encoding="utf-8")
+
+
+@app.get("/health")
+def health() -> dict:
+    index = bm25_index()
+    return {
+        "status": "ok",
+        "tokenizer": "jieba_search",
+        "chunks": len(index.chunks),
+        "terms": len(index.postings),
+        "avgdl": round(index.avgdl, 2),
+        "use_qdrant": os.getenv("USE_QDRANT", "1") == "1",
+        "model": os.getenv("CHAT_MODEL", "gpt-4o-mini"),
+    }
+
+
+@app.get("/subjects")
+def subjects() -> dict:
+    return {"subjects": list_subjects()}
 
 
 @app.get("/source-pdf/{source_name}")
@@ -84,6 +106,7 @@ def session_detail(session_id: str) -> dict:
                 "role": item["role"],
                 "content": item["content"],
                 "citations": item["citations"],
+                "mode": item.get("mode", ""),
                 "created_at": item["created_at"],
             }
             for item in store.get_messages(session_id)
@@ -99,14 +122,16 @@ def remove_session(session_id: str) -> dict:
 
 @app.post("/reindex")
 def reindex() -> dict:
-    """重建向量库（由 8091 在知识库增删后调用）。"""
-    from hybrid_retriever import COLLECTION, build, qdrant_client
+    """增量同步向量库（由 8091 在知识库增删后调用）。"""
+    from hybrid_retriever import COLLECTION, QDRANT_LOCK, build, qdrant_client
 
-    build()
-    return {"points": qdrant_client().count(COLLECTION).count}
+    sync_stats = build(incremental=True)
+    with QDRANT_LOCK:
+        points = qdrant_client().count(COLLECTION).count
+    return {"points": points, **sync_stats}
 
 
-def _chat(request: ChatRequest, progress=None, on_token=None) -> dict:
+def _chat(request: ChatRequest, progress=None, on_token=None, cancel_event: threading.Event | None = None) -> dict:
     question = request.question.strip()
     session_id = request.session_id or store.create_session()
     stored = store.get_messages(session_id)
@@ -117,11 +142,20 @@ def _chat(request: ChatRequest, progress=None, on_token=None) -> dict:
 
     result = lc_rag.answer(
         question, history=history, top_k=request.top_k, debug=request.debug,
-        progress=progress, on_token=on_token,
+        progress=progress, on_token=on_token, subject=request.subject,
+        cancel_event=cancel_event,
     )
+    if result.get("mode") == "cancelled":
+        return {"session_id": session_id, **result}
 
     store.add_message(session_id, "user", question)
-    store.add_message(session_id, "assistant", result.get("answer", ""), result.get("citations", []))
+    store.add_message(
+        session_id,
+        "assistant",
+        result.get("answer", ""),
+        result.get("citations", []),
+        mode=result.get("mode", ""),
+    )
     if not stored:
         store.rename_session(session_id, question)
 
@@ -142,6 +176,7 @@ def chat_stream(request: ChatRequest):
 
     def events():
         messages: queue.Queue = queue.Queue()
+        cancel_event = threading.Event()
         emitted_tokens = False
 
         def run_chat():
@@ -150,33 +185,37 @@ def chat_stream(request: ChatRequest):
                     request,
                     lambda message: messages.put(("status", message)),
                     lambda token: messages.put(("token", token)),
+                    cancel_event=cancel_event,
                 )
                 messages.put(("result", result))
             except Exception as exc:
                 messages.put(("error", str(exc)))
 
         threading.Thread(target=run_chat, daemon=True).start()
-        yield encode({"type": "status", "message": "正在准备检索…"})
-        while True:
-            kind, value = messages.get()
-            if kind == "status":
-                yield encode({"type": "status", "message": value})
-                continue
-            if kind == "token":
-                emitted_tokens = True
-                yield encode({"type": "token", "content": value})
-                continue
-            if kind == "error":
-                yield encode({"type": "error", "message": value})
-                break
+        try:
+            yield encode({"type": "status", "message": "正在准备检索…"})
+            while True:
+                kind, value = messages.get()
+                if kind == "status":
+                    yield encode({"type": "status", "message": value})
+                    continue
+                if kind == "token":
+                    emitted_tokens = True
+                    yield encode({"type": "token", "content": value})
+                    continue
+                if kind == "error":
+                    yield encode({"type": "error", "message": value})
+                    break
 
-            result = value
-            answer = result.get("answer", "")
-            if not emitted_tokens:
-                for offset in range(0, len(answer), 18):
-                    yield encode({"type": "token", "content": answer[offset:offset + 18]})
-            yield encode({"type": "done", "result": result})
-            break
+                result = value
+                answer = result.get("answer", "")
+                if not emitted_tokens and result.get("mode") != "cancelled":
+                    for offset in range(0, len(answer), 18):
+                        yield encode({"type": "token", "content": answer[offset:offset + 18]})
+                yield encode({"type": "done", "result": result})
+                break
+        finally:
+            cancel_event.set()
 
     return StreamingResponse(
         events(),

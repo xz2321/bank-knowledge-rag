@@ -38,14 +38,17 @@ def review_docs() -> list[Path]:
 
 
 def process(doc: Path) -> int:
-    if doc.parent.name == "markdown":
+    if doc.resolve().parent == KB_DIR.resolve():
         source = RAW_DIR / doc.name
         if not source.exists():
             print(f"跳过（找不到原始解析）：{doc.name}")
             return 0
         with tempfile.TemporaryDirectory() as tmp:
             extract_embedded_images(source, Path(tmp), prefix="img")
-            return inline_image_notes(doc, image_notes(Path(tmp)))
+            written = inline_image_notes(doc, image_notes(Path(tmp)))
+        if written > 0:
+            doc.with_suffix(".pages.json").unlink(missing_ok=True)
+        return written
     assets = doc.parent / "assets"
     if assets.exists() and any(assets.iterdir()):
         return inline_image_notes(doc, image_notes(assets))
