@@ -57,8 +57,8 @@ def topic_and_question(sentence: str, headings: list[str]) -> tuple[str, str] | 
             prefix = colon_parts[-1]
         prefix = re.sub(r"[（(][^（）()]*[）)]", "", prefix)
         prefix = re.sub(r"^(?:其中|而|并且|此外|同时|因此|在.+?中|所谓的?|主要|大体上|观点\S{0,8}认为)", "", prefix)
-        prefix = prefix.strip(" —–-·_（）()【】[]{}：:，,。；;、")
-        prefix = re.sub(r"^[（(）)\d一二三四五六七八九十、.\s-]+", "", prefix).strip()
+        prefix = prefix.strip(" —–-·_（）()【】[]{}：:，,。；;、＞<>")
+        prefix = re.sub(r"^(?:[（(）)\d一二三四五六七八九十]+[、，,.\s]+|[\d.\s-]+)", "", prefix).strip()
         if 2 <= len(prefix) <= 22:
             topic = prefix
             verb = cue.group(0)
@@ -78,12 +78,12 @@ def topic_and_question(sentence: str, headings: list[str]) -> tuple[str, str] | 
         if colon and re.search(r"有|包括|分为|是|指|由", colon.group(2)):
             topic = clean(colon.group(1)).strip()
             question = f"{topic}是什么？"
-    topic = topic.strip(" ：:，,。；;（）()—–-•·【】[]{}<>")
+    topic = topic.strip(" ：:，,。；;（）()—–-•·【】[]{}<>＞")
     if not (2 <= len(topic) <= 22 and question and len(question) <= 45):
         return None
     if topic in {"内容", "特点", "原则", "公式", "方法", "定义", "概念", "因素", "问题", "主要", "大体上", "比较", "微观", "宏观"}:
         return None
-    if re.search(r"(?:因此|大体上|主要|观点|不应|被|应该|的)$", topic) or re.search(r"[\d：:（）(){}]", topic) or topic.startswith(("、", "）", "(")):
+    if re.search(r"(?:因此|大体上|主要|观点|不应|被|应该|的)$", topic) or re.search(r"[\d：:（）(){},，、；;＞<【】\[\]]", topic) or topic.startswith(("、", "）", "(")):
         return None
     return topic, question
 
@@ -96,13 +96,13 @@ def clean_candidate(topic: str, question: str, reference: str) -> bool:
         return False
     if not re.search(r"[\u4e00-\u9fff]", topic):
         return False
-    if re.search(r"[\d$∆Δ∑√=+*/#【】{}<>•·|：:（）()]", topic):
+    if re.search(r"[\d$∆Δ∑√=+*/#【】\[\]{}<>＞•·|：:（）(),，、；;\s]", topic):
         return False
     if re.search(r"<\w+|colspan|rowspan|\uFFFD|\?{2,}|\*{2,}", reference, re.I):
         return False
-    if re.match(r"^(?:因为|所以|因此|后者|前者|其中|并且|而|将|应当|主要|大体|以便|对|从|根据此)", topic):
+    if re.match(r"^(?:因为|所以|因此|后者|前者|其中|并且|而|将|应当|主要|大体|以便|对|从|根据此|并|就|以|把|按|为|但|又|再|即|且|仍|才|还)", topic):
         return False
-    if re.search(r"(?:的|是|应当|应该|可以|包括|并|与|和|的情况下)$", topic):
+    if re.search(r"(?:的|是|应当|应该|可以|包括|并|与|和|的情况下|划分|得到|收集|综合|全面|反映)$", topic):
         return False
     if re.search(r"(?:前者|后者|这类|该类|它|其中|上述|本身)$", topic):
         return False
