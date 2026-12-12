@@ -244,21 +244,44 @@ def split_page_marked_text(text: str) -> list[tuple[int, int, str]]:
 
 def split_sidecar_page_text(text: str, sidecar: Path) -> list[tuple[int, int, str]]:
     """Read page ranges from metadata kept outside the clean Markdown text."""
+    entries = load_sidecar_spans(sidecar)
+    blocks: list[tuple[int, int, str]] = []
+    for item in entries:
+        body = text[item["start"]:item["end"]].strip()
+        if body:
+            blocks.append((item["page_start"], item["page_end"], body))
+    return blocks
+
+
+def load_sidecar_spans(sidecar: Path) -> list[dict[str, int]]:
+    """读取 .pages.json 中的字符区间到页码的映射列表。"""
     try:
         entries = json.loads(sidecar.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    blocks: list[tuple[int, int, str]] = []
+    spans: list[dict[str, int]] = []
     for item in entries if isinstance(entries, list) else []:
         try:
-            start, end = int(item["start"]), int(item["end"])
-            page_start, page_end = int(item["page_start"]), int(item["page_end"])
+            spans.append({
+                "start": int(item["start"]),
+                "end": int(item["end"]),
+                "page_start": int(item["page_start"]),
+                "page_end": int(item["page_end"]),
+            })
         except (KeyError, TypeError, ValueError):
             continue
-        body = text[start:end].strip()
-        if body:
-            blocks.append((page_start, page_end, body))
-    return blocks
+    return spans
+
+
+def map_span_to_pages(start: int, end: int, spans: list[dict[str, int]]) -> tuple[int | None, int | None]:
+    """根据字符区间 [start, end) 在 sidecar 页码映射中计算起始与结束页。"""
+    matched = [
+        item for item in spans
+        if item["end"] > start and item["start"] < end
+    ]
+    if not matched:
+        return None, None
+    return min(item["page_start"] for item in matched), max(item["page_end"] for item in matched)
 
 
 def split_sections(text: str) -> list[tuple[str, str]]:
@@ -315,32 +338,108 @@ def merge_small_sections(sections: list[tuple[str, str]], min_size: int) -> list
     return result
 
 
-def split_children(text: str, size: int, overlap: int) -> list[str]:
-    """把一节内容切成用于召回的“子块”，段落边界优先，带少量重叠。"""
+_TABLE_BLOCK_RE = re.compile(r"^\s*(<table\b[^>]*>)(.*?)(</table>)\s*$", re.IGNORECASE | re.DOTALL)
+_TABLE_TR_RE = re.compile(r"<tr\b[^>]*>.*?</tr>", re.IGNORECASE | re.DOTALL)
+_OVERLAP_BREAK_RE = re.compile(r"[。！？；\n]")
+
+
+def _sentence_overlap(text: str, overlap: int) -> str:
+    """在末尾 overlap 窗口内对齐到最近的句末/换行边界，避免从词中间劈开。"""
+    if not text or overlap <= 0:
+        return ""
+    tail = text[-overlap:]
+    match = _OVERLAP_BREAK_RE.search(tail)
+    if match:
+        candidate = tail[match.end():].strip()
+        if len(candidate) >= 20:
+            return candidate
+    return tail.strip()
+
+
+def split_table_paragraph(paragraph: str, size: int) -> list[str] | None:
+    """按 <tr> 行边界切分超长 HTML 表格，为每段保留完整 <table>...</table> 与首行表头。"""
+    match = _TABLE_BLOCK_RE.match(paragraph)
+    if not match:
+        return None
+    open_tag, inner, close_tag = match.group(1), match.group(2), match.group(3)
+    rows = _TABLE_TR_RE.findall(inner)
+    if len(rows) < 2:
+        return None
+    header = rows[0]
+    parts: list[str] = []
+    current_rows: list[str] = [header]
+    current_len = len(open_tag) + len(header) + len(close_tag)
+    for row in rows[1:]:
+        if len(current_rows) > 1 and current_len + len(row) > size:
+            parts.append(f"{open_tag}{''.join(current_rows)}{close_tag}")
+            current_rows = [header, row]
+            current_len = len(open_tag) + len(header) + len(row) + len(close_tag)
+        else:
+            current_rows.append(row)
+            current_len += len(row)
+    if current_rows:
+        parts.append(f"{open_tag}{''.join(current_rows)}{close_tag}")
+    return parts
+
+
+def split_children(text: str, size: int, overlap: int, min_child: int = 80) -> list[str]:
+    """把一节内容切成用于召回的“子块”：表格按行切、句边界重叠、合并极短碎片块。"""
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     children: list[str] = []
     current = ""
     for paragraph in paragraphs:
         if len(paragraph) > size:
-            # 超长段落（常见于表格/OCR 长行）按字符硬切
             if current:
                 children.append(current)
                 current = ""
-            for start in range(0, len(paragraph), size - overlap):
-                piece = paragraph[start:start + size]
-                if piece.strip():
-                    children.append(piece.strip())
+            table_parts = split_table_paragraph(paragraph, size)
+            if table_parts is not None:
+                children.extend(table_parts)
+                continue
+            # 非表格超长段落按句末优先或字符窗口切分
+            for start in range(0, len(paragraph), max(1, size - overlap)):
+                piece = paragraph[start:start + size].strip()
+                if piece:
+                    children.append(piece)
             continue
-        if len(current) + len(paragraph) + 2 <= size:
+        if not current:
+            current = paragraph
+        elif len(current) + len(paragraph) + 2 <= size:
             current = f"{current}\n\n{paragraph}".strip()
         else:
-            if current:
-                children.append(current)
-            tail = current[-overlap:] if current else ""
-            current = f"{tail}\n\n{paragraph}".strip()
+            children.append(current)
+            tail = _sentence_overlap(current, overlap)
+            if tail and len(tail) + len(paragraph) + 2 <= size:
+                current = f"{tail}\n\n{paragraph}".strip()
+            else:
+                current = paragraph
     if current:
         children.append(current)
-    return children
+
+    # 合并尾段或过短孤立碎片（例如页尾半句/标题行），避免产生 < 80 字的噪声块。
+    max_merged = size + 160
+    merged: list[str] = []
+    for piece in children:
+        if (
+            merged
+            and len(piece) < min_child
+            and "<table" not in piece.lower()
+            and "<table" not in merged[-1].lower()
+            and len(merged[-1]) + len(piece) + 2 <= max_merged
+        ):
+            merged[-1] = f"{merged[-1]}\n\n{piece}".strip()
+        else:
+            merged.append(piece)
+    if (
+        len(merged) >= 2
+        and len(merged[0]) < 30
+        and "<table" not in merged[0].lower()
+        and "<table" not in merged[1].lower()
+        and len(merged[0]) + len(merged[1]) + 2 <= max_merged
+    ):
+        merged[1] = f"{merged[0]}\n\n{merged[1]}".strip()
+        merged.pop(0)
+    return merged
 
 
 def fill_estimated_pages(records: list[dict]) -> int:
@@ -389,7 +488,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=ROOT / "knowledge_base_output" / "local_index.json")
     parser.add_argument("--chunk-size", type=int, default=int(os.getenv("CHUNK_SIZE", "600")), help="子块大小（召回单元）")
     parser.add_argument("--overlap", type=int, default=int(os.getenv("CHUNK_OVERLAP", "80")), help="子块重叠字符数")
-    parser.add_argument("--parent-size", type=int, default=int(os.getenv("PARENT_SIZE", "2000")), help="父块（喂给大模型）最大字符数")
+    parser.add_argument("--parent-size", type=int, default=int(os.getenv("PARENT_SIZE", "2400")), help="父块最大字符数")
     parser.add_argument("--min-section", type=int, default=int(os.getenv("MIN_SECTION", "200")), help="小节短于该值时与相邻小节合并")
     args = parser.parse_args()
     records: list[dict[str, object]] = []
@@ -402,25 +501,42 @@ def main() -> int:
         pdf = find_pdf(source)
         page_full, page_offsets, page_total = page_index(pdf) if pdf else ("", [], 0)
         print(f"{source}: PDF={pdf.name if pdf else '未找到'}，{page_total} 页")
-        marked_blocks = split_sidecar_page_text(text, path.with_suffix(".pages.json"))
-        if not marked_blocks:
+        sidecar_spans = load_sidecar_spans(path.with_suffix(".pages.json"))
+        if sidecar_spans:
+            # 存在 sidecar 字符偏移映射时，按全篇标题完整切分，不再因跨页强行割裂小节。
+            blocks = [(None, None, text)]
+        else:
             marked_blocks = split_page_marked_text(text)
-        blocks = marked_blocks or [(None, None, text)]
+            blocks = marked_blocks or [(None, None, text)]
         current_heading = ""
+        text_cursor = 0
         for block_no, (marked_start, marked_end, block_text) in enumerate(blocks, 1):
             for section_no, group in enumerate(
                 group_sections(split_sections(block_text), args.min_section), 1
             ):
-                parent_id = f"{source}#p{marked_start or 'auto'}-{marked_end or ''}#{block_no}-{section_no}"
+                parent_id = f"{source}#p{marked_start or 'span'}-{marked_end or ''}#{block_no}-{section_no}"
                 parent_text = "\n\n".join(body for _, body in group)[: args.parent_size]
                 fallback_heading = next((heading for heading, _ in group if heading), current_heading)
-                pending: list[tuple[str, str, int | None, int | None]] = []
+                pending: list[tuple[str, str, int | None, int | None, str]] = []
                 for section_heading, section_body in group:
                     if section_heading:
                         current_heading = section_heading.lstrip("# ").strip()
                     heading_label = (section_heading or fallback_heading).lstrip("# ").strip()
                     for child in split_children(section_body, args.chunk_size, args.overlap):
-                        if marked_start is not None:
+                        page_source = "parser" if (marked_start is not None or sidecar_spans) else "text_match"
+                        if sidecar_spans:
+                            anchor = child[:40]
+                            pos = text.find(anchor, max(0, text_cursor - 200)) if anchor else -1
+                            if pos < 0 and anchor:
+                                pos = text.find(anchor)
+                            if pos >= 0:
+                                text_cursor = pos + len(anchor)
+                                page, page_end = map_span_to_pages(pos, pos + len(child), sidecar_spans)
+                            else:
+                                page, page_end = locate_page(page_full, page_offsets, child)
+                                if page is None:
+                                    page_source = "text_match"
+                        elif marked_start is not None:
                             page, page_end = marked_start, marked_end
                             if marked_start != marked_end:
                                 matched_page, matched_end = locate_page(page_full, page_offsets, child)
@@ -429,15 +545,15 @@ def main() -> int:
                                     page = page_end = matched_page
                         else:
                             page, page_end = locate_page(page_full, page_offsets, child)
-                        pending.append((heading_label, child, page, page_end))
+                        pending.append((heading_label, child, page, page_end, page_source))
 
-                # Legacy Markdown without parser page markers still uses text matching.
-                known = [page for _, _, page, _ in pending if page]
+                # 组内未命中的子块优先用同组邻近页兜底
+                known = [page for _, _, page, _, _ in pending if page]
                 fallback_page = Counter(known).most_common(1)[0][0] if known else None
-                if fallback_page is None and marked_start is None:
+                if fallback_page is None and marked_start is None and not sidecar_spans:
                     fallback_page, _ = locate_page(page_full, page_offsets, parent_text)
 
-                for heading_label, child, page, page_end in pending:
+                for heading_label, child, page, page_end, page_source in pending:
                     page = page or fallback_page
                     page_end = page_end or page
                     records.append({
@@ -452,7 +568,7 @@ def main() -> int:
                             "page": page,
                             "page_end": page_end,
                             "page_estimated": False,
-                            "page_source": "parser" if marked_start is not None else "text_match",
+                            "page_source": page_source,
                         },
                     })
     args.output.parent.mkdir(parents=True, exist_ok=True)
