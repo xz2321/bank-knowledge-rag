@@ -198,6 +198,40 @@ header .meta{font-size:12px;color:var(--faint);font-weight:400}
   font-size:11.5px;font-weight:500;
 }
 .cite-toggle:hover{text-decoration:underline}
+.cite-img-badge{
+  font-size:11px;font-weight:500;padding:2px 8px;border-radius:980px;
+  background:rgba(52,199,89,.12);color:#1f8a3c;
+}
+.cite-page-btn{
+  padding:3px 10px;border:1px solid var(--line-strong);border-radius:980px;
+  background:var(--surface);color:var(--muted);font-size:11.5px;font-weight:500;line-height:1.4;
+}
+.cite-page-btn:hover{color:var(--brand);border-color:var(--brand)}
+.cite-preview-wrap{margin-top:10px}
+.cite-preview{
+  display:block;max-width:100%;max-height:240px;width:auto;height:auto;
+  border-radius:10px;border:1px solid var(--line);background:#fff;
+  box-shadow:var(--shadow-sm);cursor:zoom-in;object-fit:contain;
+}
+.cite-preview:hover{border-color:var(--brand)}
+.lightbox{
+  position:fixed;inset:0;z-index:50;display:none;flex-direction:column;align-items:center;justify-content:center;
+  padding:20px;background:rgba(0,0,0,.72);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+}
+.lightbox.open{display:flex}
+.lightbox-bar{
+  width:min(960px,94vw);display:flex;align-items:center;gap:12px;margin-bottom:10px;color:#fff;font-size:13px;
+}
+.lightbox-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.lightbox-btn{
+  padding:6px 14px;border-radius:980px;border:1px solid rgba(255,255,255,.25);
+  background:rgba(255,255,255,.14);color:#fff;font-size:12.5px;text-decoration:none;
+}
+.lightbox-btn:hover{background:rgba(255,255,255,.24)}
+.lightbox-img{
+  max-width:min(960px,94vw);max-height:82vh;border-radius:12px;background:#fff;
+  box-shadow:0 24px 64px rgba(0,0,0,.45);object-fit:contain;
+}
 .cite-src{color:var(--faint);font-size:11px;margin-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .bubble p{margin:0 0 10px}
@@ -344,6 +378,14 @@ button.send:disabled{opacity:.42;box-shadow:none;transform:none;cursor:default}
     <div class="hint">回答仅基于已导入资料；找不到依据会直接说明，并给出可核对的引用。</div>
   </div>
 </main>
+<div id="img-lightbox" class="lightbox" onclick="if(event.target===this)closeLightbox()">
+  <div class="lightbox-bar">
+    <span id="lightbox-title" class="lightbox-title"></span>
+    <a id="lightbox-pdf" class="lightbox-btn" href="#" target="_blank" rel="noopener noreferrer" hidden>打开原 PDF</a>
+    <button type="button" class="lightbox-btn" onclick="closeLightbox()">关闭</button>
+  </div>
+  <img id="lightbox-img" class="lightbox-img" alt="原页图片预览">
+</div>
 
 <script>
 let current = null;          // { id, title }
@@ -416,6 +458,47 @@ function renderMarkdown(text) {
   return html;
 }
 
+function openLightbox(imageUrl, title, pdfUrl) {
+  const box = document.getElementById('img-lightbox');
+  const img = document.getElementById('lightbox-img');
+  const label = document.getElementById('lightbox-title');
+  const pdfLink = document.getElementById('lightbox-pdf');
+  img.src = imageUrl;
+  label.textContent = title || '原页预览';
+  if (pdfUrl) {
+    pdfLink.href = pdfUrl;
+    pdfLink.hidden = false;
+  } else {
+    pdfLink.hidden = true;
+  }
+  box.classList.add('open');
+}
+
+function closeLightbox() {
+  const box = document.getElementById('img-lightbox');
+  if (!box) return;
+  box.classList.remove('open');
+  document.getElementById('lightbox-img').removeAttribute('src');
+}
+
+document.addEventListener('keydown', function (event) {
+  if (event.key === 'Escape') closeLightbox();
+});
+
+function createPagePreview(c) {
+  const wrap = el('div', 'cite-preview-wrap');
+  const img = document.createElement('img');
+  img.className = 'cite-preview';
+  img.loading = 'lazy';
+  img.src = c.page_image_url;
+  const pageTitle = (c.title || '本地知识库') + (c.page ? (' · 第 ' + c.page + ' 页') : '');
+  img.alt = pageTitle;
+  img.title = '点击放大查看原页';
+  img.onclick = function () { openLightbox(c.page_image_url, pageTitle, c.pdf_url); };
+  wrap.appendChild(img);
+  return wrap;
+}
+
 function renderCitations(box, citations) {
   if (!citations || !citations.length) return;
   const wrap = el('div', 'cites');
@@ -448,6 +531,26 @@ function renderCitations(box, citations) {
       if (meta.length) metaRow.appendChild(document.createTextNode(' · '));
       metaRow.appendChild(pageLink);
     }
+    if (c.has_image) {
+      metaRow.appendChild(el('span', 'cite-img-badge', '含图表'));
+    }
+    let previewBox = null;
+    if (c.page_image_url && !c.has_image) {
+      const previewBtn = el('button', 'cite-page-btn', '预览原页');
+      previewBtn.type = 'button';
+      previewBtn.onclick = function () {
+        if (!previewBox) {
+          previewBox = createPagePreview(c);
+          row.insertBefore(previewBox, row.querySelector('.cite-src'));
+          previewBtn.textContent = '收起原页';
+        } else {
+          const hidden = !previewBox.hidden;
+          previewBox.hidden = hidden;
+          previewBtn.textContent = hidden ? '预览原页' : '收起原页';
+        }
+      };
+      metaRow.appendChild(previewBtn);
+    }
     if (metaRow.childNodes.length) row.appendChild(metaRow);
     if (c.snippet) row.appendChild(el('div', 'cite-snip', c.snippet));
     if (c.full_text && c.full_text.length > (c.snippet || '').length + 20) {
@@ -462,6 +565,9 @@ function renderCitations(box, citations) {
       };
       row.appendChild(toggleBtn);
       row.appendChild(fullBox);
+    }
+    if (c.page_image_url && c.has_image) {
+      row.appendChild(createPagePreview(c));
     }
     if (c.source_path) {
       const src = el('div', 'cite-src', c.source_path);

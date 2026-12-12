@@ -1,6 +1,7 @@
 """LangChain LCEL 版问答服务（运行在 .lc 环境，端口 8090）。"""
 from __future__ import annotations
 
+import hashlib
 import os
 import json
 import queue
@@ -23,6 +24,8 @@ from retrieval import bm25_index, list_subjects  # noqa: E402
 from build_local_index import find_pdf  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+PAGE_CACHE_DIR = ROOT / "knowledge_base_output" / "page_cache"
+_PAGE_RENDER_LOCK = threading.Lock()
 
 
 @asynccontextmanager
@@ -85,6 +88,40 @@ def source_pdf(source_name: str):
     if pdf is None or ROOT not in pdf.resolve().parents:
         raise HTTPException(404, "原始 PDF 不存在")
     return FileResponse(pdf, media_type="application/pdf", filename=pdf.name, content_disposition_type="inline")
+
+
+@app.get("/source-page-image/{source_name}")
+def source_page_image(source_name: str, page: int = 1):
+    """把引用命中的 PDF 页实时渲染为 PNG 预览图，并在本地缓存。"""
+    if page < 1:
+        raise HTTPException(400, "页码必须大于等于 1")
+    filename = Path(source_name).name
+    pdf = find_pdf(filename)
+    if pdf is None or ROOT not in pdf.resolve().parents:
+        raise HTTPException(404, "原始 PDF 不存在")
+
+    resolved = pdf.resolve()
+    key = hashlib.sha1(str(resolved).encode("utf-8")).hexdigest()[:12]
+    cache_file = PAGE_CACHE_DIR / f"{key}_p{page}.png"
+    pdf_mtime = resolved.stat().st_mtime_ns
+    if not (cache_file.is_file() and cache_file.stat().st_mtime_ns >= pdf_mtime):
+        with _PAGE_RENDER_LOCK:
+            if not (cache_file.is_file() and cache_file.stat().st_mtime_ns >= pdf_mtime):
+                import pymupdf
+
+                PAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                with pymupdf.open(resolved) as doc:
+                    if page > doc.page_count:
+                        raise HTTPException(404, "页码超出范围")
+                    pix = doc[page - 1].get_pixmap(dpi=150)
+                    tmp_file = cache_file.with_suffix(".tmp.png")
+                    pix.save(str(tmp_file))
+                    tmp_file.replace(cache_file)
+    return FileResponse(
+        cache_file,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/sessions")

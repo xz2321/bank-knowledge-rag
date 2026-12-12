@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
+from build_local_index import find_pdf
 from config import load_env
 from retrieval import bm25_index, score, terms
 
@@ -361,6 +363,30 @@ def _bounded_parent_window(joined: str, parent_text: str, max_chars: int) -> str
     return parent_text[start:start + max_chars]
 
 
+@lru_cache(maxsize=512)
+def _page_has_image(title: str, page: int | None) -> bool:
+    """检查 PDF 指定页是否包含位图或较复杂的矢量图形（如思维导图/流程图）。"""
+    if not title or not page or page < 1:
+        return False
+    pdf = find_pdf(title)
+    if pdf is None:
+        return False
+    try:
+        import pymupdf
+
+        with pymupdf.open(pdf) as doc:
+            if page > doc.page_count:
+                return False
+            pdf_page = doc[page - 1]
+            if pdf_page.get_images():
+                return True
+            if len(pdf_page.get_drawings()) >= 15:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def build_citations(records: list[dict], query: str, limit: int = 5) -> list[dict]:
     """按同节 parent_id 合并命中的子块，生成 [1..n] 的引用与生成上下文。
 
@@ -439,6 +465,7 @@ def build_citations(records: list[dict], query: str, limit: int = 5) -> list[dic
 
         min_page = min(group["pages"]) if group["pages"] else None
         max_page_end = max(group["page_ends"]) if group["page_ends"] else min_page
+        encoded_title = quote(group["title"], safe="")
         citations.append({
             "id": len(citations) + 1,
             "title": group["title"],
@@ -453,8 +480,9 @@ def build_citations(records: list[dict], query: str, limit: int = 5) -> list[dic
             "page": min_page,
             "page_end": max_page_end,
             "page_estimated": group["page_estimated"],
-            "pdf_url": (f"/source-pdf/{quote(group['title'], safe='')}#page={min_page}"
-                        if min_page else ""),
+            "pdf_url": (f"/source-pdf/{encoded_title}#page={min_page}" if min_page else ""),
+            "page_image_url": (f"/source-page-image/{encoded_title}?page={min_page}" if min_page else ""),
+            "has_image": _page_has_image(group["title"], min_page),
             "text": evidence_text,
         })
 
