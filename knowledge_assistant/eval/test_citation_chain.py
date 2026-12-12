@@ -35,7 +35,14 @@ import rerank
 import retrieval
 import review_app
 from build_knowledge_base import classify_page, clean_routed_markdown, make_markdown, split_page_runs
-from build_local_index import IMAGE_PLACEHOLDER, extract_subject, inline_image_notes, split_sidecar_page_text
+from build_local_index import (
+    IMAGE_PLACEHOLDER,
+    extract_subject,
+    inline_image_notes,
+    map_span_to_pages,
+    split_children,
+    split_sidecar_page_text,
+)
 from eval_rag import configured_judge, evaluate_item, load_gold, load_index, summarize, validate
 from lc_rag import FusionRetriever, deduplicate_documents, expand_subqueries
 from rag_utils import validate_citations
@@ -750,6 +757,139 @@ class NextStageOptimizationTests(unittest.TestCase):
         with patch.dict(os.environ, {"TEST_INT": "42", "TEST_BOOL": "true"}):
             self.assertEqual(config.env_int("TEST_INT", 1), 42)
             self.assertTrue(config.env_bool("TEST_BOOL", False))
+
+    def test_build_citations_sets_page_image_url_and_has_image(self):
+        records = [
+            {
+                "title": "经济金融-货币金融学",
+                "content": "商业银行经营原则图解。",
+                "score": 0.91,
+                "metadata": {"parent_id": "p1", "heading": "经营原则", "page": 12, "page_end": 12},
+            }
+        ]
+        with patch.object(rag_utils, "bm25_index", return_value=SimpleNamespace(total=100, df={})), \
+             patch.object(rag_utils, "_page_has_image", return_value=True):
+            cites = rag_utils.build_citations(records, "商业银行经营原则")
+        self.assertEqual(len(cites), 1)
+        self.assertEqual(cites[0]["page_image_url"], "/source-page-image/%E7%BB%8F%E6%B5%8E%E9%87%91%E8%9E%8D-%E8%B4%A7%E5%B8%81%E9%87%91%E8%9E%8D%E5%AD%A6?page=12")
+        self.assertTrue(cites[0]["has_image"])
+
+    def test_source_page_image_renders_and_caches_png(self):
+        import pymupdf
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pdf_path = root / "sample.pdf"
+            cache_dir = root / "page_cache"
+            doc = pymupdf.open()
+            page = doc.new_page()
+            page.insert_text((72, 72), "Bank Knowledge Test Page")
+            doc.save(pdf_path)
+            doc.close()
+
+            with patch.object(lc_qa_app, "ROOT", root), \
+                 patch.object(lc_qa_app, "PAGE_CACHE_DIR", cache_dir), \
+                 patch("lc_qa_app.find_pdf", return_value=pdf_path):
+                res = lc_qa_app.source_page_image("sample.pdf", page=1)
+                self.assertEqual(res.media_type, "image/png")
+                self.assertTrue(Path(res.path).is_file())
+                self.assertGreater(Path(res.path).stat().st_size, 100)
+
+                with self.assertRaises(HTTPException) as bad_page:
+                    lc_qa_app.source_page_image("sample.pdf", page=0)
+                self.assertEqual(bad_page.exception.status_code, 400)
+
+                with self.assertRaises(HTTPException) as oob_page:
+                    lc_qa_app.source_page_image("sample.pdf", page=2)
+                self.assertEqual(oob_page.exception.status_code, 404)
+
+    def test_needs_condense_skips_independent_long_questions(self):
+        hist = [{"role": "user", "content": "杜邦分析法是什么"}, {"role": "assistant", "content": "介绍..."}]
+        self.assertFalse(lc_rag.needs_condense([], "它怎么算"))
+        self.assertFalse(lc_rag.needs_condense(hist, "商业银行的经营原则是什么？"))
+        self.assertTrue(lc_rag.needs_condense(hist, "那它和权益乘数是什么关系"))
+        self.assertTrue(lc_rag.needs_condense(hist, "怎么算"))
+
+    def test_format_context_and_trim_history_respect_char_budgets(self):
+        cites = [
+            {"id": i, "title": "财务管理", "heading": f"节{i}", "text": "正文内容" * 150}
+            for i in (1, 2, 3)
+        ]
+        ctx = lc_rag.format_context(cites, max_chars=900)
+        self.assertLessEqual(len(ctx), 920)
+        self.assertIn("[1]", ctx)
+        self.assertNotIn("[3]", ctx)
+
+        with patch.dict(os.environ, {"MAX_HISTORY_CHARS_PER_MSG": "100"}):
+            trimmed = lc_rag._trim_history([{"role": "assistant", "content": "甲" * 200}])
+        self.assertEqual(len(trimmed), 1)
+        self.assertLessEqual(len(trimmed[0]["content"]), 101)
+
+    def test_chat_llm_passes_max_output_tokens_when_configured(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "MAX_OUTPUT_TOKENS": "512"}):
+            llm = lc_rag.chat_llm()
+            self.assertEqual(llm.max_tokens, 512)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test", "MAX_OUTPUT_TOKENS": "0"}):
+            llm_default = lc_rag.chat_llm()
+            self.assertIsNone(llm_default.max_tokens)
+
+    def test_qa_cache_hits_on_repeated_single_turn_query(self):
+        docs = [
+            Document(
+                page_content="杜邦分析法核心公式：净资产收益率 = 销售净利率 × 总资产周转率 × 权益乘数。",
+                metadata={"title": "财务管理", "parent_id": "p1", "relevance": 0.95},
+            )
+        ]
+        lc_rag._QA_CACHE.clear()
+        with patch("lc_rag.build_retriever", return_value=_StubRetriever(docs=docs)), \
+             patch("lc_rag.rerank_documents", side_effect=lambda payload: payload), \
+             patch("lc_rag.has_evidence", return_value=True), \
+             patch("lc_rag.build_citations", return_value=[{
+                 "id": 1, "title": "财务管理", "heading": "杜邦分析法", "score": 0.95,
+                 "snippet": "杜邦分析法核心公式", "full_text": "杜邦分析法核心公式",
+                 "source_path": "a.md", "parent_id": "p1",
+                 "page": 1, "page_end": 1, "page_estimated": False, "pdf_url": "",
+                 "page_image_url": "", "has_image": False,
+                 "text": "杜邦分析法核心公式：净资产收益率 = 销售净利率 × 总资产周转率 × 权益乘数。",
+             }]), \
+             patch.object(lc_rag, "answer_chain", SimpleNamespace(invoke=lambda _: "核心公式如下[1]")):
+            first = lc_rag.answer("杜邦分析法公式")
+            self.assertEqual(first["mode"], "answer")
+
+        with patch("lc_rag.build_retriever", side_effect=AssertionError("cache should bypass retrieval")):
+            second = lc_rag.answer("杜邦分析法公式")
+        self.assertEqual(second["answer"], first["answer"])
+        lc_rag._QA_CACHE.clear()
+
+    def test_split_children_preserves_tables_merges_short_tails_and_uses_sentence_overlap(self):
+        rows = "".join(f"<tr><td>指标{i}</td><td>含义说明文字内容长度测试{i}</td></tr>" for i in range(10))
+        table_html = f"<table><tr><th>项目</th><th>含义</th></tr>{rows}</table>"
+        table_parts = split_children(table_html, size=200, overlap=40)
+        self.assertGreaterEqual(len(table_parts), 2)
+        for part in table_parts:
+            self.assertEqual(part.count("<table"), 1)
+            self.assertEqual(part.count("</table>"), 1)
+            self.assertIn("<th>项目</th>", part)
+
+        prose = (
+            "第一句讲述货币政策工具的基本作用与传导机制。"
+            "第二句说明存款准备金率调整对商业银行信贷供给的影响。\n\n"
+            "第三段是主干定义，详细解释公开市场操作如何调节基础货币总量并影响市场利率水平。\n\n"
+            "尾段仅有二十多个字的补充说明。"
+        )
+        chunks = split_children(prose, size=110, overlap=45)
+        self.assertTrue(all(len(c) >= 50 for c in chunks))
+        if len(chunks) >= 2:
+            self.assertFalse(chunks[1].startswith("机制。"))
+
+    def test_map_span_to_pages_resolves_cross_page_ranges(self):
+        spans = [
+            {"start": 0, "end": 80, "page_start": 1, "page_end": 1},
+            {"start": 82, "end": 160, "page_start": 2, "page_end": 2},
+        ]
+        self.assertEqual(map_span_to_pages(10, 60, spans), (1, 1))
+        self.assertEqual(map_span_to_pages(40, 120, spans), (1, 2))
+        self.assertEqual(map_span_to_pages(200, 220, spans), (None, None))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -28,12 +29,12 @@ from langchain_core.runnables import RunnableLambda, RunnablePassthrough
 from langchain_openai import ChatOpenAI
 from qdrant_client import models
 
-from config import get_logger, load_env
+from config import env_bool, env_int, get_logger, load_env
 
 load_env()
 logger = get_logger("lc_rag")
 
-from retrieval import bm25_search, clean_for_index, saturate  # noqa: E402
+from retrieval import INDEX_PATH, bm25_search, clean_for_index, saturate  # noqa: E402
 from rerank import rerank  # noqa: E402
 from rag_utils import (  # noqa: E402
     ADVICE_RE,
@@ -71,13 +72,17 @@ ANSWER_PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
-def chat_llm(temperature: float = 0.2) -> ChatOpenAI:
-    return ChatOpenAI(
-        model=os.getenv("CHAT_MODEL", "gpt-4o-mini"),
-        api_key=os.getenv("OPENAI_API_KEY"),
-        base_url=os.getenv("OPENAI_BASE_URL") or None,
-        temperature=temperature,
-    )
+def chat_llm(temperature: float = 0.2, max_tokens: int | None = None) -> ChatOpenAI:
+    resolved_max = max_tokens if max_tokens is not None else env_int("MAX_OUTPUT_TOKENS", 0)
+    kwargs: dict[str, Any] = {
+        "model": os.getenv("CHAT_MODEL", "gpt-4o-mini"),
+        "api_key": os.getenv("OPENAI_API_KEY"),
+        "base_url": os.getenv("OPENAI_BASE_URL") or None,
+        "temperature": temperature,
+    }
+    if resolved_max > 0:
+        kwargs["max_tokens"] = resolved_max
+    return ChatOpenAI(**kwargs)
 
 
 class QwenEmbeddings(Embeddings):
@@ -447,15 +452,40 @@ def build_retriever(top_k: int, subject: str | None = None) -> FusionRetriever:
 
 
 # ---- 两个 LCEL 链：改写、生成 ----
-rewrite_chain = REWRITE_PROMPT | chat_llm(temperature=0) | StrOutputParser()
+rewrite_chain = REWRITE_PROMPT | chat_llm(temperature=0, max_tokens=0) | StrOutputParser()
 answer_chain = ANSWER_PROMPT | chat_llm(temperature=0.2) | StrOutputParser()
+
+_FOLLOWUP_CUE_RE = re.compile(r"(它|这|那|上述|该|前者|后者|第[一二三四五六七八九十\d]|它们|两者|二者|同样|呢$)")
+_QA_CACHE_LOCK = threading.Lock()
+_QA_CACHE: OrderedDict[tuple[str, str, int, Any], dict] = OrderedDict()
+
+
+def _index_version() -> Any:
+    try:
+        st = INDEX_PATH.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def needs_condense(history: list[dict], question: str) -> bool:
+    """仅当存在对话历史且当前问题包含指代/追问词或过短时才调 LLM 改写。"""
+    if not history:
+        return False
+    if env_bool("CONDENSE_ALWAYS", False):
+        return True
+    cleaned = (question or "").strip()
+    if len(cleaned) < 6:
+        return True
+    return bool(_FOLLOWUP_CUE_RE.search(cleaned))
 
 
 def condense(history: list[dict], question: str) -> str:
-    if not history:
+    if not needs_condense(history, question):
         return question
     dialogue = "\n".join(
-        f"{'用户' if item.get('role') == 'user' else '助手'}：{item.get('content', '')}" for item in history[-4:]
+        f"{'用户' if item.get('role') == 'user' else '助手'}：{str(item.get('content', ''))[:300]}"
+        for item in history[-4:]
     )
     try:
         rewritten = rewrite_chain.invoke({"history": dialogue, "question": question}).strip()
@@ -478,10 +508,41 @@ def _cancelled_reply(partial: str, best: float, query: str) -> dict:
     }
 
 
-def format_context(citations: list[dict]) -> str:
-    return "\n\n".join(
-        f"[{item['id']}] 来源：{item['title']}（{item['heading'] or '正文'}）\n{item['text']}" for item in citations
-    )
+def _trim_history(history: list[dict], max_turns: int = 4) -> list[dict]:
+    max_chars = max(80, env_int("MAX_HISTORY_CHARS_PER_MSG", 300))
+    trimmed: list[dict] = []
+    for item in history[-max_turns:]:
+        role = item.get("role", "user")
+        if role not in {"user", "assistant"}:
+            continue
+        content = str(item.get("content", ""))
+        if len(content) > max_chars:
+            content = content[:max_chars].rstrip() + "…"
+        trimmed.append({"role": role, "content": content})
+    return trimmed
+
+
+def format_context(citations: list[dict], max_chars: int | None = None) -> str:
+    """按总字符预算拼接引用资料，避免多条长父块把输入 Token 撑爆。"""
+    budget = max_chars if max_chars is not None else max(600, env_int("MAX_CONTEXT_CHARS", 3600))
+    blocks: list[str] = []
+    used = 0
+    for item in citations:
+        header = f"[{item['id']}] 来源：{item['title']}（{item['heading'] or '正文'}）\n"
+        body = str(item.get("text", ""))
+        block = header + body
+        if not blocks and len(block) > budget:
+            blocks.append(header + body[: max(100, budget - len(header))])
+            break
+        sep = 2 if blocks else 0
+        if used + sep + len(block) > budget:
+            remaining = budget - used - sep - len(header)
+            if remaining >= 180:
+                blocks.append(header + body[:remaining].rstrip() + "…")
+            break
+        blocks.append(block)
+        used += sep + len(block)
+    return "\n\n".join(blocks)
 
 
 def answer(
@@ -508,7 +569,17 @@ def answer(
                 "citations": [], "sources": [], "grounded": False, "best_score": 0.0,
                 "question_used": question, "reason": "policy"}
 
-    # 2) LCEL：改写 → 对比拆解 + 并行双路检索 → 重排 → 近重复折叠
+    cache_limit = env_int("QA_CACHE_SIZE", 64)
+    cache_key = (question, (subject or "").strip(), top_k, _index_version())
+    if cache_limit > 0 and not history and not debug:
+        with _QA_CACHE_LOCK:
+            cached = _QA_CACHE.get(cache_key)
+            if cached is not None:
+                _QA_CACHE.move_to_end(cache_key)
+                logger.info("命中单轮问答缓存（0 LLM Token）：%s", question[:40])
+                return dict(cached)
+
+    # 2) LCEL：按需改写 → 对比拆解 + 并行双路检索 → 重排 → 近重复折叠
     if cancel_event is not None and cancel_event.is_set():
         return _cancelled_reply("", 0.0, question)
     if progress:
@@ -568,16 +639,17 @@ def answer(
     if progress:
         progress("已找到相关资料，正在生成答案…")
     citations = build_citations(records, search_query)
-    # 4) LCEL 生成链
-    messages = [
-        {"role": item.get("role", "user"), "content": item.get("content", "")}
-        for item in history[-4:]
-        if item.get("role") in {"user", "assistant"}
-    ]
-    chain_input = {"context": format_context(citations), "question": question, "history": messages}
+    # 4) LCEL 生成链（受总上下文与历史长度预算控制）
+    messages = _trim_history(history, max_turns=4)
+    context_text = format_context(citations)
+    chain_input = {"context": context_text, "question": question, "history": messages}
+    active_chain = answer_chain
+    max_out = env_int("MAX_OUTPUT_TOKENS", 0)
+    if max_out > 0:
+        active_chain = ANSWER_PROMPT | chat_llm(temperature=0.2, max_tokens=max_out) | StrOutputParser()
     if on_token:
         chunks = []
-        for chunk in answer_chain.stream(chain_input):
+        for chunk in active_chain.stream(chain_input):
             if cancel_event is not None and cancel_event.is_set():
                 return _cancelled_reply("".join(chunks), best, search_query)
             if chunk:
@@ -585,7 +657,14 @@ def answer(
                 on_token(chunk)
         text = "".join(chunks)
     else:
-        text = answer_chain.invoke(chain_input)
+        text = active_chain.invoke(chain_input)
+    logger.info(
+        "Token预算统计 | q=%s | context_chars=%d | history_turns=%d | answer_chars=%d",
+        question[:30],
+        len(context_text),
+        len(messages),
+        len(text),
+    )
     if progress:
         progress("答案已生成，正在检查引用编号和主张覆盖…")
     text = format_answer_markdown(text)
@@ -608,6 +687,8 @@ def answer(
             "page_end": item.get("page_end"),
             "page_estimated": item.get("page_estimated", False),
             "pdf_url": item.get("pdf_url", ""),
+            "page_image_url": item.get("page_image_url", ""),
+            "has_image": bool(item.get("has_image", False)),
         }
         for item in citations
     ]
@@ -637,4 +718,10 @@ def answer(
             }
             for record in records
         ]
+    elif cache_limit > 0 and not history:
+        with _QA_CACHE_LOCK:
+            _QA_CACHE[cache_key] = dict(payload)
+            _QA_CACHE.move_to_end(cache_key)
+            while len(_QA_CACHE) > cache_limit:
+                _QA_CACHE.popitem(last=False)
     return payload
